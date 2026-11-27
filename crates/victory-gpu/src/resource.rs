@@ -2175,8 +2175,11 @@ pub(crate) fn let_go_idle() {
     // system memory is commit too. Short of it (`VICTORY_RESIDENCY=1`), idle
     // copies go after seconds, not the 10 minutes room on the card keeps them.
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if crate::residency::pressured() && card_spills(budget, used) => (5_000, u64::MAX),
-        None if crate::residency::pressured() => (5_000, u64::MAX),
+        // Oldest first and 512 MB a sweep (kripotker 3940a01e: all those idle 5 s at once
+        // were let go and made again in the next seconds, with frames of 1-6 s), and
+        // only from a card full enough to spill (mavis-9070xt 08452833).
+        Some([budget, used, ..]) if crate::residency::pressured() && card_spills(budget, used) => (10_000, 512 << 20),
+        None if crate::residency::pressured() => (10_000, 512 << 20),
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
