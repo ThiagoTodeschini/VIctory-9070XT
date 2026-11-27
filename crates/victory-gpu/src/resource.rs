@@ -1152,6 +1152,9 @@ struct Resource {
     /// access, the colour texture shaders write instead ([`Twin`]).
     #[cfg(windows)]
     host: Hosted,
+    /// The RGB9E5 twin AMD's upscaler writes ([`rgb9e5_fsr_output`]).
+    #[cfg(windows)]
+    fsr_output: std::sync::OnceLock<Option<Box<crate::ffx::rgb9e5::Output>>>,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -2576,6 +2579,17 @@ fn host_texture_as(
         }
         value
     });
+    // The output of the title's FidelityFX upscale, answered by AMD's PC
+    // upscaler (`crate::ffx`, from klbf-lab 124702f): RGB9E5 with render
+    // target and unordered access, which a host may not make. Then the host
+    // copy is made plain, and the upscaler writes a twin of its own
+    // (`crate::ffx::rgb9e5`).
+    let clear_value = if !reserved && rgb9e5_fallback(desc, &host.device) {
+        d.flags = 0;
+        None
+    } else {
+        clear_value
+    };
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -2652,6 +2666,63 @@ fn host_texture_as(
         });
     }
     texture
+}
+
+/// Whether `desc` is the FidelityFX output (RGB9E5, render target and
+/// unordered access) that this host cannot write, with the PC upscaler on
+/// ([`host_texture_as`]). The host's support is asked once.
+#[cfg(windows)]
+fn rgb9e5_fallback(desc: &ResourceDesc, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    if !desc.rgb9e5_fsr_candidate() || !crate::ffx::enabled() {
+        return false;
+    }
+    static WRITABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let writable = *WRITABLE.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            ..Default::default()
+        };
+        // SAFETY: the feature selector matches the initialized structure.
+        let query = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+        };
+        let writable = query.is_ok()
+            && support.Support1.contains(D3D12_FORMAT_SUPPORT1_RENDER_TARGET)
+            && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+            && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+        tracing::info!(result = ?query.map_err(|e| e.code()), writable, "RGB9E5 host format support");
+        writable
+    });
+    !writable
+}
+
+#[cfg(windows)]
+pub(crate) fn rgb9e5_fsr_output(this: This) -> Option<&'static crate::ffx::rgb9e5::Output> {
+    let resource = resource(this);
+    if !resource.desc.rgb9e5_fsr_candidate() {
+        return None;
+    }
+    let texture = host_copy(this)?;
+    resource
+        .fsr_output
+        .get_or_init(|| crate::ffx::rgb9e5::Output::new(&texture.texture).map(Box::new))
+        .as_deref()
+}
+
+#[cfg(windows)]
+impl ResourceDesc {
+    fn rgb9e5_fsr_candidate(&self) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        self.format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32
+            && self.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+            && self.depth_or_array_size == 1
+            && self.mip_levels == 1
+            && self.sample_count == 1
+            && self.flags & 0xf == 0x5
+    }
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2796,6 +2867,8 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
         },
+        #[cfg(windows)]
+        fsr_output: std::sync::OnceLock::new(),
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
     #[cfg(windows)]

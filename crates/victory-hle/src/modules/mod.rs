@@ -17,7 +17,11 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod dualsense;
+#[cfg(windows)]
 pub mod fidelityfx;
+#[cfg(windows)]
+pub mod ffx;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
@@ -75,7 +79,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]
-    if fidelityfx::serving() {
+    if victory_gpu::ffx::enabled() {
+        all.push(ffx::module());
+    } else if fidelityfx::serving() {
         all.push(fidelityfx::module());
     }
     all

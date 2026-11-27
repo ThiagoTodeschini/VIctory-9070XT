@@ -499,6 +499,25 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const HOST_CALL: u64 = after(17);
+
+/// A call of ours made at its place among the written-down calls of `this`,
+/// on the list of ours they are made on, when the stream gets there: what is
+/// not a list method but records on the list (the title's FidelityFX
+/// upscale, `crate::ffx`, Isaac 26.11: with the title's list behind no host
+/// list of its own, the upscale found none and the picture stayed black).
+/// `false` if `this` is not being written down; the call is then dropped.
+pub(crate) fn defer(this: This, call: Box<dyn FnOnce(This) + Send>) -> bool {
+    if this.is_null() || !on() {
+        return false;
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return false;
+    }
+    front.put(HOST_CALL, &[Box::into_raw(Box::new(call)) as u64]);
+    true
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -727,6 +746,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            continue;
+        }
+        if op == HOST_CALL {
+            // SAFETY: made by `defer`, named once.
+            let call = *unsafe { Box::from_raw(w[0] as *mut Box<dyn FnOnce(This) + Send>) };
+            if !skip {
+                call(list);
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
