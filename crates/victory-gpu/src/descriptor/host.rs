@@ -2831,7 +2831,11 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let twin_slot = views.slot(at + 1);
+                LISTED_TWIN.with(|t| t.set(twin_slot.ptr));
+                let kept = make_twinned(&view, views.slot(at), Some(twin_slot));
+                LISTED_TWIN.with(|t| t.set(0));
+                let kept = kept?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3850,6 +3854,23 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     true
 }
 
+thread_local! {
+    /// The twin slot [`HostHeap::make_listed`] is making a view in now, of this
+    /// thread's [`ListViews`] (0: none).
+    static LISTED_TWIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `twin` is a slot [`move_raw`] may change: one of this thread's in
+/// a heap the card does not see, copied whole into the heap it does see
+/// afterwards. That is this thread's staged slot ([`staged`]), or the twin
+/// slot of the view [`HostHeap::make_listed`] is making in this thread's
+/// [`ListViews`]. The culling and lighting dispatches' views are made there
+/// (the tree culling's batch lists among them): their twins off 16 bytes were
+/// null views, and its second dispatch read no batches (trees flickered).
+fn twin_is_ours(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) || LISTED_TWIN.with(|t| t.get() == twin.ptr)
+}
+
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
@@ -3967,7 +3988,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(twin_is_ours(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4091,7 +4112,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(twin_is_ours(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5523,6 +5544,22 @@ mod tests {
             assert_eq!(moved[12..], before[12..]);
         } else {
             assert_eq!(words(), before);
+        }
+    }
+
+    /// A twin may be moved in this thread's staged slot, or in the twin slot of
+    /// the listed view being made now; not in another slot, nor that one after.
+    #[test]
+    fn only_this_threads_own_twin_slots_are_moved() {
+        let other = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 };
+        assert!(!twin_is_ours(other));
+        LISTED_TWIN.with(|t| t.set(other.ptr));
+        assert!(twin_is_ours(other));
+        assert!(!std::thread::spawn(move || twin_is_ours(other)).join().unwrap(), "another thread's");
+        LISTED_TWIN.with(|t| t.set(0));
+        assert!(!twin_is_ours(other));
+        if let Some(staged) = staged(false, 1) {
+            assert!(twin_is_ours(staged));
         }
     }
 
