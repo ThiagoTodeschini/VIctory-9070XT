@@ -363,6 +363,11 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    /// Which of `root_srvs` the shader reads from the bytes its raw view
+    /// begins early by ([`biased_root_srvs`]): a bit for each of the first
+    /// 64, worked out with the pipeline. (Ported from ProjectLeonida/mandy
+    /// cce11849, after maren-halv/VIctory-DXR e0e549a.)
+    pub(crate) root_srvs_biased: u64,
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -374,6 +379,35 @@ impl Stage {
             .translated()
             .expect("host pipelines are made from translated shaders")
     }
+
+    /// Whether the shader adds the bytes the raw view of `root_srvs[at]`
+    /// begins early by (`victory_shader::emit::USER_VIEW_BIAS`).
+    pub(crate) fn root_srv_biased(&self, at: usize) -> bool {
+        match at {
+            0..64 => self.root_srvs_biased >> at & 1 != 0,
+            _ => self
+                .root_srvs
+                .get(at)
+                .is_some_and(|&(slot, _)| biases(&self.translated().host.user_data, slot)),
+        }
+    }
+}
+
+/// Whether a shader with `user_data` adds the bytes the raw view of the root
+/// SRV in the title's root parameter `slot` begins early by.
+fn biases(user_data: &[victory_shader::emit::UserData], slot: u8) -> bool {
+    let bias = victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS);
+    user_data.iter().any(|u| u.slot == slot && u.root == bias)
+}
+
+/// [`Stage::root_srvs_biased`] for a shader with `user_data`.
+fn biased_root_srvs(root_srvs: &[(u8, u32)], user_data: &[victory_shader::emit::UserData]) -> u64 {
+    root_srvs
+        .iter()
+        .take(64)
+        .enumerate()
+        .filter(|&(_, &(slot, _))| biases(user_data, slot))
+        .fold(0, |mask, (at, _)| mask | 1 << at)
 }
 
 pub(crate) struct HostPipeline {
@@ -484,6 +518,7 @@ impl HostPipeline {
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
+                root_srvs_biased: 0,
                 root_uavs: Vec::new(),
             };
             let dwords = t.user_data_dwords();
@@ -575,6 +610,7 @@ impl HostPipeline {
                     });
                 }
             }
+            stage.root_srvs_biased = biased_root_srvs(&stage.root_srvs, &t.user_data);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
