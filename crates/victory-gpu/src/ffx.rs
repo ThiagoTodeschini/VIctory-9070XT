@@ -805,6 +805,23 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// The last frame prepared, plus one.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
+/// The one prepared before it, plus one: with the title a frame ahead, the
+/// next present's prepare is recorded before the present it follows.
+static PREPARED_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an upscale that comes after this present's own is the title's
+/// next frame, recorded ahead (`VICTORY_FG_AHEAD=0`: skipped, as before).
+/// Skipping it left the next present without a prepare, so frame
+/// generation went off for it: 1 to 4 frames a second, 10 to 14 while the
+/// picture flashed black (2026-11-28), and pictures went back and forth.
+fn ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FG_AHEAD").is_none_or(|v| v != "0");
+        tracing::info!(on, "ffx: an upscale ahead of its present prepares the next present (VICTORY_FG_AHEAD=0: skipped)");
+        on
+    })
+}
 
 /// (Local diagnostics, 2026-11-28: the game's picture started flashing black
 /// now and then and did not stop until a restart.) Since the last frame
@@ -845,7 +862,12 @@ fn f8_pressed() -> bool {
     };
     let down = state < 0;
     let was = DOWN.swap(down, Ordering::Relaxed);
-    ours && down && !was
+    // Off unless `VICTORY_FG_F8=1`: letting the context go while the card
+    // may still run its work removed the device (2026-11-28, two presses
+    // 1.6 s apart; also 07:01 after one).
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FG_F8").is_some_and(|v| v == "1"));
+    on && ours && down && !was
 }
 
 /// Whether `VICTORY_FRAMEGEN=1` asks for frame generation and AMD's
@@ -971,11 +993,27 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
         stat(ST_PREPARE_SKIPPED);
         return;
     }
-    let frame = FRAME.load(Ordering::Acquire);
-    if PREPARED.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
-        stat(ST_EXTRA_UPSCALE);
+    if snapshot_on() {
+        snapshot(d);
         return;
     }
+    let now = FRAME.load(Ordering::Acquire);
+    let last = PREPARED.load(Ordering::Acquire);
+    let frame = if last == now + 1 {
+        stat(ST_EXTRA_UPSCALE);
+        if !ahead_on() {
+            return;
+        }
+        // The title's next frame, recorded before this present.
+        now + 1
+    } else {
+        now
+    };
+    if last >= frame + 1 {
+        return;
+    }
+    PREPARED_BEFORE.store(last, Ordering::Release);
+    PREPARED.store(frame + 1, Ordering::Release);
     if d.reset {
         stat(ST_CAMERA_RESET);
     }
@@ -986,6 +1024,7 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
     let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
     if CONTEXT.load(Ordering::Acquire).is_null() && !create_framegen(api, &fg) {
         PREPARED.store(0, Ordering::Release);
+        PREPARED_BEFORE.store(0, Ordering::Release);
         return;
     }
     let prepare = PrepareV2 {
@@ -1007,6 +1046,7 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
     let r = unsafe { (api.dispatch)(CONTEXT.as_ptr(), (&raw const prepare).cast()) };
     if r != OK {
         PREPARED.store(0, Ordering::Release);
+        PREPARED_BEFORE.store(0, Ordering::Release);
         stat(ST_PREPARE_FAILED);
         static TOLD: AtomicU64 = AtomicU64::new(0);
         if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
@@ -1017,6 +1057,234 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
     FIRST.call_once(|| {
         tracing::info!(frame, render = ?d.render_size, result = r, "ffx: first frame generation prepare recorded");
     });
+}
+
+/// Whether each upscale's depth and motion vectors are copied aside, and
+/// the frame generation prepare recorded at the present that shows its
+/// image (`VICTORY_FG_SNAPSHOT=0`: at the upscale, as before). The SDK keeps
+/// one prepared frame: a title that records its next frame's upscale before
+/// presenting the one before had the next frame's depth and motion paired
+/// with the image shown, and the generated frames flashed black and jumped
+/// back and forth (2026-11-28); preparing the next present at the early
+/// upscale (`VICTORY_FG_AHEAD`) overwrote the shown one's at once.
+fn snapshot_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FG_SNAPSHOT").is_none_or(|v| v != "0");
+        tracing::info!(on, "ffx: frame generation prepared at the present, from copies of each upscale's depth and motion (VICTORY_FG_SNAPSHOT=0: at the upscale)");
+        on
+    })
+}
+
+/// Copies kept aside; more upscales than this between presents drop the oldest.
+const SNAPSHOTS: usize = 4;
+const WAITING_MAX: usize = 3;
+
+/// One upscale's depth and motion vectors, copied, and its prepare.
+struct Snapshot {
+    depth: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    motion: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    prepare: PrepareV2,
+}
+
+struct Snapshots {
+    slots: Vec<Snapshot>,
+    /// Slots waiting for their present, oldest first.
+    waiting: std::collections::VecDeque<usize>,
+    next: usize,
+    told: bool,
+}
+
+// SAFETY: used under its lock only; the textures are free-threaded D3D12 objects.
+unsafe impl Send for Snapshots {}
+
+static SNAPS: std::sync::Mutex<Option<Snapshots>> = std::sync::Mutex::new(None);
+/// Since the start: upscales dropped for want of a present, presents without one.
+static SNAP_DROPPED: AtomicU64 = AtomicU64::new(0);
+static SNAP_MISSED: AtomicU64 = AtomicU64::new(0);
+
+fn empty_prepare() -> PrepareV2 {
+    PrepareV2 {
+        header: header(DISPATCH_FRAMEGEN_PREPARE_V2),
+        frame: 0,
+        flags: 0,
+        command_list: std::ptr::null_mut(),
+        render_size: [0; 2],
+        jitter: [0.0; 2],
+        motion_vector_scale: [0.0; 2],
+        frame_time_delta: 0.0,
+        reset: false,
+        camera: [0.0; 4],
+        depth: NO_RESOURCE,
+        motion_vectors: NO_RESOURCE,
+        camera_vectors: [0.0; 12],
+    }
+}
+
+/// A copy of `source` (same description) in `slot`, made when missing or of
+/// another shape: `Some(true)` when just made (in the common state).
+fn snapshot_texture(
+    slot: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    source: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: a live host texture.
+    let desc = unsafe { source.GetDesc() };
+    if let Some(have) = slot.as_ref() {
+        // SAFETY: our own texture.
+        let had = unsafe { have.GetDesc() };
+        if had.Width == desc.Width && had.Height == desc.Height && had.Format == desc.Format && had.MipLevels == desc.MipLevels {
+            return Some(false);
+        }
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a live host texture's device.
+    unsafe { source.GetDevice(&mut device) }.ok()?;
+    let device = device?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation with the source's own description.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    }
+    .ok()?;
+    *slot = Some(made?);
+    Some(true)
+}
+
+/// At an upscale: copies its depth and motion vectors aside, on its list,
+/// for the present that shows its image ([`framegen_prepare_at_present`]).
+fn snapshot(d: &DispatchUpscale) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    // SAFETY: borrowed from the upscale's live host list and textures.
+    let (Some(list), Some(depth), Some(motion)) = (unsafe {
+        (
+            ID3D12GraphicsCommandList::from_raw_borrowed(&d.command_list),
+            ID3D12Resource::from_raw_borrowed(&d.resources[DEPTH].resource),
+            ID3D12Resource::from_raw_borrowed(&d.resources[MOTION_VECTORS].resource),
+        )
+    }) else {
+        stat(ST_PREPARE_SKIPPED);
+        return;
+    };
+    if d.reset {
+        stat(ST_CAMERA_RESET);
+    }
+    let dt_us = if d.frame_time_delta.is_finite() && d.frame_time_delta > 0.0 { (d.frame_time_delta * 1000.0) as u64 } else { 0 };
+    FG_STATS[ST_DT_SUM_US].fetch_add(dt_us, Ordering::Relaxed);
+    stat(ST_DT_N);
+    FG_STATS[ST_DT_MAX_US].fetch_max(dt_us, Ordering::Relaxed);
+    let mut guard = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let snaps = guard.get_or_insert_with(|| Snapshots {
+        slots: (0..SNAPSHOTS).map(|_| Snapshot { depth: None, motion: None, prepare: empty_prepare() }).collect(),
+        waiting: std::collections::VecDeque::new(),
+        next: 0,
+        told: false,
+    });
+    let i = snaps.next;
+    snaps.next = (i + 1) % SNAPSHOTS;
+    if let Some(at) = snaps.waiting.iter().position(|&w| w == i) {
+        snaps.waiting.remove(at);
+        SNAP_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    let told = &mut snaps.told;
+    let slot = &mut snaps.slots[i];
+    let (Some(new_depth), Some(new_motion)) = (snapshot_texture(&mut slot.depth, depth), snapshot_texture(&mut slot.motion, motion)) else {
+        if !*told {
+            *told = true;
+            tracing::warn!("ffx: a copy of the upscale's depth or motion could not be made; that frame is not generated");
+        }
+        return;
+    };
+    let (Some(copy_depth), Some(copy_motion)) = (slot.depth.as_ref(), slot.motion.as_ref()) else { return };
+    let host = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let was = |new: bool| if new { D3D12_RESOURCE_STATE_COMMON } else { host };
+    // SAFETY: barriers and copies on the upscale's open host list; the
+    // upscale left its inputs in `host` and our copies stay in it between uses.
+    unsafe {
+        list.ResourceBarrier(&[
+            crate::host::transition(depth, host, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(motion, host, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(copy_depth, was(new_depth), D3D12_RESOURCE_STATE_COPY_DEST),
+            crate::host::transition(copy_motion, was(new_motion), D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.CopyResource(copy_depth, depth);
+        list.CopyResource(copy_motion, motion);
+        list.ResourceBarrier(&[
+            crate::host::transition(depth, D3D12_RESOURCE_STATE_COPY_SOURCE, host),
+            crate::host::transition(motion, D3D12_RESOURCE_STATE_COPY_SOURCE, host),
+            crate::host::transition(copy_depth, D3D12_RESOURCE_STATE_COPY_DEST, host),
+            crate::host::transition(copy_motion, D3D12_RESOURCE_STATE_COPY_DEST, host),
+        ]);
+    }
+    let mut depth_res = d.resources[DEPTH];
+    depth_res.resource = copy_depth.as_raw();
+    depth_res.state = FFX_COMPUTE_READ;
+    let mut motion_res = d.resources[MOTION_VECTORS];
+    motion_res.resource = copy_motion.as_raw();
+    motion_res.state = FFX_COMPUTE_READ;
+    slot.prepare = PrepareV2 {
+        render_size: d.render_size,
+        jitter: d.jitter,
+        motion_vector_scale: d.motion_vector_scale,
+        frame_time_delta: d.frame_time_delta,
+        reset: d.reset,
+        camera: d.camera,
+        depth: depth_res,
+        motion_vectors: motion_res,
+        ..empty_prepare()
+    };
+    snaps.waiting.push_back(i);
+    while snaps.waiting.len() > WAITING_MAX {
+        snaps.waiting.pop_front();
+        SNAP_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// At a present, on the host list that copies the image to the swap chain:
+/// records the frame generation prepare from the oldest upscale copied
+/// aside ([`snapshot`]), the one whose image is shown.
+pub(crate) fn framegen_prepare_at_present(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
+    if !snapshot_on() || FAILED.load(Ordering::Relaxed) || SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let Some(api) = api() else { return };
+    let frame = FRAME.load(Ordering::Acquire);
+    let mut guard = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = guard.as_mut().and_then(|s| s.waiting.pop_front()) else {
+        SNAP_MISSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
+    if CONTEXT.load(Ordering::Acquire).is_null() && !create_framegen(api, &fg) {
+        return;
+    }
+    let Some(snaps) = guard.as_mut() else { return };
+    let kept = &snaps.slots[i].prepare;
+    let prepare = PrepareV2 {
+        frame,
+        command_list: list.as_raw(),
+        render_size: kept.render_size,
+        jitter: kept.jitter,
+        motion_vector_scale: kept.motion_vector_scale,
+        frame_time_delta: kept.frame_time_delta,
+        reset: kept.reset,
+        camera: kept.camera,
+        depth: kept.depth,
+        motion_vectors: kept.motion_vectors,
+        ..empty_prepare()
+    };
+    // SAFETY: the SDK's call on an open host list with our live copies.
+    let r = unsafe { (api.dispatch)(CONTEXT.as_ptr(), (&raw const prepare).cast()) };
+    if r == OK {
+        PREPARED.store(frame + 1, Ordering::Release);
+    } else {
+        stat(ST_PREPARE_FAILED);
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!(r, frame, "ffx: frame generation prepare at the present refused");
+        }
+    }
 }
 
 /// Makes the frame generation context; `false` if it cannot be made yet
@@ -1128,11 +1396,13 @@ pub(crate) fn framegen_before_present(
         }
         CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
         PREPARED.store(0, Ordering::Release);
+        PREPARED_BEFORE.store(0, Ordering::Release);
         stat(ST_F8);
         tracing::warn!(frame, "ffx: F8: frame generation context let go; made again at the next upscale");
         return;
     }
-    let on = PREPARED.load(Ordering::Acquire) == frame + 1;
+    let on = PREPARED.load(Ordering::Acquire) == frame + 1
+        || PREPARED_BEFORE.load(Ordering::Acquire) == frame + 1;
     stat(if on { ST_ON } else { ST_OFF });
     configure(api, &fg, frame, on);
 }
@@ -1168,6 +1438,8 @@ pub(crate) fn framegen_after_present(presented: Option<u32>) {
         configure_refused = st[ST_CONFIGURE_REFUSED],
         camera_resets = st[ST_CAMERA_RESET],
         f8 = st[ST_F8],
+        copies_dropped = SNAP_DROPPED.swap(0, Ordering::Relaxed),
+        presents_without_copy = SNAP_MISSED.swap(0, Ordering::Relaxed),
         dt_ms = format_args!("{dt_ms:.1}"),
         dt_max_ms = format_args!("{:.1}", st[ST_DT_MAX_US] as f64 / 1000.0),
         "ffx: frame generation: {real_fps:.1} real fps, {presented_fps:.1} fps presented"

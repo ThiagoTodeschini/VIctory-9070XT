@@ -247,7 +247,9 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
+        let started = std::time::Instant::now();
         convolver.process(input, output, command.gains[0] * gain());
+        cost::add(started.elapsed(), convolver.parts());
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -381,5 +383,48 @@ mod tests {
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+}
+
+/// What the computed convolutions cost, logged every 10 s: the CPU time
+/// they took, the blocks computed and the longest response (in blocks).
+mod cost {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Tally {
+        since: Option<Instant>,
+        spent: Duration,
+        worst: Duration,
+        blocks: u64,
+        longest: usize,
+    }
+
+    static TALLY: Mutex<Tally> = Mutex::new(Tally {
+        since: None,
+        spent: Duration::ZERO,
+        worst: Duration::ZERO,
+        blocks: 0,
+        longest: 0,
+    });
+
+    pub(super) fn add(took: Duration, parts: usize) {
+        let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let since = *t.since.get_or_insert_with(Instant::now);
+        t.spent += took;
+        t.worst = t.worst.max(took);
+        t.blocks += 1;
+        t.longest = t.longest.max(parts);
+        let window = since.elapsed();
+        if window >= Duration::from_secs(10) {
+            tracing::info!(
+                ms_per_second = format_args!("{:.2}", t.spent.as_secs_f64() * 1000.0 / window.as_secs_f64()),
+                blocks_per_second = format_args!("{:.0}", t.blocks as f64 / window.as_secs_f64()),
+                worst_ms = format_args!("{:.2}", t.worst.as_secs_f64() * 1000.0),
+                longest_blocks = t.longest,
+                "audio DSP: convolutions computed"
+            );
+            *t = Tally { since: Some(Instant::now()), spent: Duration::ZERO, worst: Duration::ZERO, blocks: 0, longest: 0 };
+        }
     }
 }

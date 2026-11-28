@@ -9,10 +9,18 @@
 //! Windows' HID parser (`HidP_*`) by their declared usages rather than by
 //! fixed offsets. Both transports and the Edge's report then read the same.
 //!
+//! The title's rumble goes back to the pad, its trigger motors as vibration
+//! in the adaptive triggers, beside a resistance of the player's choosing
+//! ([`output`]).
+//!
 //! shortcut: touchpad, gyro and the lightbar are not reported (the title's
-//! pad surface has no axes for them); rumble is not sent back yet.
+//! pad surface has no axes for them).
 
 #![allow(non_snake_case)]
+
+mod output;
+
+pub use output::{set_motors, switch_off, switch_off_standalone};
 
 use std::sync::{Mutex, Once};
 use std::time::Duration;
@@ -83,11 +91,12 @@ pub fn latest() -> Option<Reading> {
 }
 
 /// An open pad: its input handle, the HID parser's description of it (freed
-/// on drop) and the input report length.
+/// on drop), the input report length and its device path (NUL-terminated).
 struct Pad {
     handle: HANDLE,
     preparsed: isize,
     input_len: usize,
+    path: Vec<u16>,
 }
 
 impl Drop for Pad {
@@ -103,6 +112,8 @@ impl Drop for Pad {
 fn reader() {
     loop {
         if let Some(pad) = open_pad() {
+            // Its output side, let go of when the pad goes away.
+            let _output = output::attach(&pad.path);
             read_reports(&pad);
         }
         *READING.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -203,6 +214,7 @@ fn open_pad() -> Option<Pad> {
                 handle,
                 preparsed,
                 input_len,
+                path,
             });
         }
         // SAFETY: the handle came from CreateFileW above and was not kept.
@@ -287,8 +299,9 @@ fn device_paths() -> Vec<Vec<u16>> {
         while unsafe { *path.add(len) } != 0 {
             len += 1;
         }
-        // SAFETY: `path` is valid for `len` u16s in the live buffer.
-        paths.push(unsafe { std::slice::from_raw_parts(path, len) }.to_vec());
+        // Kept with its NUL, since CreateFileW reads up to it.
+        // SAFETY: `path` is valid for `len` u16s and the NUL in the live buffer.
+        paths.push(unsafe { std::slice::from_raw_parts(path, len + 1) }.to_vec());
     }
     // SAFETY: the set is ours.
     unsafe { SetupDiDestroyDeviceInfoList(set) };

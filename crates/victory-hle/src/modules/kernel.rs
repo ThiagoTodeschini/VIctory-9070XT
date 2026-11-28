@@ -238,6 +238,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
+    // A DualSense keeps its trigger resistance and motor speeds until told.
+    #[cfg(windows)]
+    crate::modules::dualsense::switch_off();
     host::exit(code)
 }
 

@@ -126,6 +126,11 @@ impl Convolver {
     }
 
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
+    /// The response's length in blocks.
+    pub(super) fn parts(&self) -> usize {
+        self.parts
+    }
+
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };

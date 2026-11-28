@@ -171,6 +171,10 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Switch a DualSense's motors and trigger effects off: it keeps them
+    /// after a run that ended without doing so (a crash).
+    #[cfg(windows)]
+    PadOff,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -256,6 +260,12 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::PadOff => {
+            let done = victory_hle::modules::dualsense::switch_off_standalone();
+            println!("{}", if done { "DualSense switched off" } else { "no DualSense took the report" });
+            Ok(())
+        }
     }
 }
 

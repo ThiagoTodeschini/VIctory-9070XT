@@ -279,6 +279,12 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The title's four motor levels (0 to 1): low and high frequency, then
+    /// the left and right trigger motors. A host without trigger motors
+    /// runs the first two.
+    fn motors(&mut self, slot: usize, levels: [f32; 4]) {
+        self.rumble(slot, motor_speed(levels[0]), motor_speed(levels[1]));
+    }
     /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
     /// When `active` is false (a physical controller owns input), any active
     /// mouse-look capture must be released without warping the cursor.
@@ -1128,10 +1134,17 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+/// A motor level (0 to 1) as an XInput motor speed.
+fn motor_speed(level: f32) -> u16 {
+    (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16
+}
+
+// shortcut: an XInput pad's trigger motors are dropped (XInput has none). The
+// host API that drives them without a redistributable is Windows.Gaming.Input
+// (WinRT `Gamepad.Vibration`), which needs WinRT bindings this crate lacks
+// outside diagnostics builds. A DualSense gets them, as vibration in its
+// adaptive triggers (`dualsense::set_motors`); the title sends trigger
+// levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1139,23 +1152,22 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
         for slot in 0..PADS {
             if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+                source.motors(slot, levels);
             }
         }
     } else {
-        source.rumble(device.index, speed(low), speed(high));
+        source.motors(device.index, levels);
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1362,6 +1374,8 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        /// A DualSense played slot 0 at the last look (no XInput pad there).
+        dualsense_plays_0: bool,
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
         just_locked: bool,
@@ -1425,12 +1439,19 @@ mod host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             #[allow(unused_mut)]
             let mut pad = match self.xinput(slot) {
-                Some(pad) => pad,
+                Some(pad) => {
+                    if slot == 0 {
+                        self.dualsense_plays_0 = false;
+                    }
+                    pad
+                }
                 // A DualSense is a HID device, not an XInput one; it plays
                 // slot 0 when no XInput pad answers there (Belobug's fork,
                 // Kam471's 34a0823).
                 None if slot == 0 => {
-                    let ds = super::super::dualsense::latest()?;
+                    let ds = super::super::dualsense::latest();
+                    self.dualsense_plays_0 = ds.is_some();
+                    let ds = ds?;
                     PadState {
                         buttons: ds.buttons,
                         left_trigger: ds.left_trigger,
@@ -1492,6 +1513,14 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+
+        fn motors(&mut self, slot: usize, levels: [f32; 4]) {
+            self.rumble(slot, super::motor_speed(levels[0]), super::motor_speed(levels[1]));
+            // The DualSense playing slot 0 also takes the trigger motors.
+            if slot == 0 && self.dualsense_plays_0 {
+                super::super::dualsense::set_motors(levels);
+            }
         }
 
         fn mouse_pad(&mut self, active: bool) -> PadState {

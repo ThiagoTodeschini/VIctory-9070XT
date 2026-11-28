@@ -407,6 +407,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // A DualSense keeps its trigger resistance and motor speeds until told.
+    #[cfg(windows)]
+    crate::modules::dualsense::switch_off();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
