@@ -56,7 +56,11 @@ fn parts_on() -> bool {
 
 impl Shard {
     const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+        Shard {
+            written: BTreeMap::new(),
+            max_written: 0,
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -68,7 +72,9 @@ impl Shard {
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let latest = before.max(now);
+        self.written.insert(page, latest);
+        self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -133,6 +139,10 @@ struct Notes([RwLock<Shard>; SHARDS]);
 struct Shard {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// The largest asking in `written` (notes only go up): a shard none of
+    /// whose notes is past a floor is skipped at once ([`Notes::all_below`]).
+    /// (Ported from maren-halv/VIctory-Fast 79a92c7c.)
+    max_written: u64,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -168,6 +178,26 @@ impl Notes {
     /// See [`Shard::parts_since`].
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         self.read(shard_of(page)).parts_since(page, taken)
+    }
+
+    /// Whether `pred` holds for every note of pages `[first, last)` past
+    /// `floor` (notes at or below it hold by themselves), in no order: a
+    /// shard whose notes are all at or below it is skipped without a look,
+    /// and nothing is gathered or sorted. (maren-halv/VIctory-Fast 79a92c7c.)
+    fn all_below(&self, first: usize, last: usize, floor: u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        if first >= last {
+            return true;
+        }
+        match pieces(first, last) {
+            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+                let s = self.read(shard_of(from));
+                s.max_written <= floor || s.written.range(from..to).all(|(&p, &w)| w <= floor || pred(p, w))
+            }),
+            None => (0..SHARDS).all(|shard| {
+                let s = self.read(shard);
+                s.max_written <= floor || s.written.range(first..last).all(|(&p, &w)| w <= floor || pred(p, w))
+            }),
+        }
     }
 
     /// The notes of pages `[first, last)` in page order, `each` of them
@@ -1381,8 +1411,22 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    // The lowest of the notes a page holds by itself under: a note at or
+    // below it is no write the copy does not hold (maren-halv/VIctory-Fast
+    // 79a92c7c: no gathering and sorting of every shard's notes).
+    let floor = if ranged != 0 {
+        ranged
+    } else {
+        let mut lowest = u64::MAX;
+        for &at in taken {
+            if at == 0 {
+                return false;
+            }
+            lowest = lowest.min(at);
+        }
+        lowest
+    };
+    j.notes.all_below(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
