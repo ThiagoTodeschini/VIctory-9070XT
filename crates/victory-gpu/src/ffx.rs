@@ -806,6 +806,48 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// The last frame prepared, plus one.
 static PREPARED: AtomicU64 = AtomicU64::new(0);
 
+/// (Local diagnostics, 2026-11-28: the game's picture started flashing black
+/// now and then and did not stop until a restart.) Since the last frame
+/// generation line ([`framegen_after_present`]): presents with frame
+/// generation on and off (no prepare of their own), prepares the SDK refused,
+/// prepares left out (no depth or motion vectors), upscales past the first of
+/// a frame, configurations refused, camera resets the title asked for,
+/// contexts let go with F8; and the frame time deltas the upscales gave
+/// (sum in microseconds, count, largest).
+static FG_STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+const ST_ON: usize = 0;
+const ST_OFF: usize = 1;
+const ST_PREPARE_FAILED: usize = 2;
+const ST_PREPARE_SKIPPED: usize = 3;
+const ST_EXTRA_UPSCALE: usize = 4;
+const ST_CONFIGURE_REFUSED: usize = 5;
+const ST_CAMERA_RESET: usize = 6;
+const ST_F8: usize = 7;
+const ST_DT_SUM_US: usize = 8;
+const ST_DT_N: usize = 9;
+const ST_DT_MAX_US: usize = 10;
+
+fn stat(i: usize) {
+    FG_STATS[i].fetch_add(1, Ordering::Relaxed);
+}
+
+/// F8 went down (since the last look) while a window of ours is in front.
+fn f8_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    const VK_F8: i32 = 0x77;
+    // SAFETY: plain queries of the input and window state.
+    let (state, ours) = unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        (GetAsyncKeyState(VK_F8), pid == std::process::id())
+    };
+    let down = state < 0;
+    let was = DOWN.swap(down, Ordering::Relaxed);
+    ours && down && !was
+}
+
 /// Whether `VICTORY_FRAMEGEN=1` asks for frame generation and AMD's
 /// upscaler (`VICTORY_FFX_DIR`, not simple mode) is there to feed it.
 pub(crate) fn framegen_on() -> bool {
@@ -922,17 +964,25 @@ pub(crate) fn framegen_display(width: u32, height: u32, format: i32) {
 // motion with the image before it; pair them by the title's own frame
 // token if the interpolation shows it.
 fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
-    if FAILED.load(Ordering::Relaxed)
-        || SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null()
-        || d.resources[DEPTH].resource.is_null()
-        || d.resources[MOTION_VECTORS].resource.is_null()
-    {
+    if FAILED.load(Ordering::Relaxed) || SWAP_CHAIN_CONTEXT.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    if d.resources[DEPTH].resource.is_null() || d.resources[MOTION_VECTORS].resource.is_null() {
+        stat(ST_PREPARE_SKIPPED);
         return;
     }
     let frame = FRAME.load(Ordering::Acquire);
     if PREPARED.swap(frame + 1, Ordering::AcqRel) == frame + 1 {
+        stat(ST_EXTRA_UPSCALE);
         return;
     }
+    if d.reset {
+        stat(ST_CAMERA_RESET);
+    }
+    let dt_us = if d.frame_time_delta.is_finite() && d.frame_time_delta > 0.0 { (d.frame_time_delta * 1000.0) as u64 } else { 0 };
+    FG_STATS[ST_DT_SUM_US].fetch_add(dt_us, Ordering::Relaxed);
+    stat(ST_DT_N);
+    FG_STATS[ST_DT_MAX_US].fetch_max(dt_us, Ordering::Relaxed);
     let fg = FRAMEGEN.lock().unwrap_or_else(|e| e.into_inner());
     if CONTEXT.load(Ordering::Acquire).is_null() && !create_framegen(api, &fg) {
         PREPARED.store(0, Ordering::Release);
@@ -957,6 +1007,11 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
     let r = unsafe { (api.dispatch)(CONTEXT.as_ptr(), (&raw const prepare).cast()) };
     if r != OK {
         PREPARED.store(0, Ordering::Release);
+        stat(ST_PREPARE_FAILED);
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::warn!(r, frame, render = ?d.render_size, "ffx: frame generation prepare refused");
+        }
     }
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
@@ -1017,6 +1072,7 @@ fn configure(api: &Api, fg: &Framegen, frame: u64, enabled: bool) {
     // SAFETY: the SDK's call on the context it made.
     let r = unsafe { (api.configure)(CONTEXT.as_ptr(), (&raw const c).cast()) };
     if r != OK {
+        stat(ST_CONFIGURE_REFUSED);
         static REPORTED: std::sync::Once = std::sync::Once::new();
         REPORTED.call_once(|| tracing::warn!(r, "ffx: frame generation configuration refused"));
     }
@@ -1059,7 +1115,26 @@ pub(crate) fn framegen_before_present(
         return;
     }
     let frame = FRAME.load(Ordering::Acquire);
-    configure(api, &fg, frame, PREPARED.load(Ordering::Acquire) == frame + 1);
+    // F8: the frame generation context is let go and made again at the next
+    // upscale, as after a resize ([`framegen_display`]), for a picture that
+    // started flashing black (local, 2026-11-28).
+    if f8_pressed() {
+        configure(api, &fg, frame, false);
+        let wait = header(DISPATCH_SWAP_CHAIN_WAIT_FOR_PRESENTS);
+        // SAFETY: the SDK's calls on the contexts it made.
+        unsafe {
+            (api.dispatch)(SWAP_CHAIN_CONTEXT.as_ptr(), (&raw const wait).cast());
+            (api.destroy)(CONTEXT.as_ptr(), std::ptr::null());
+        }
+        CONTEXT.store(std::ptr::null_mut(), Ordering::Release);
+        PREPARED.store(0, Ordering::Release);
+        stat(ST_F8);
+        tracing::warn!(frame, "ffx: F8: frame generation context let go; made again at the next upscale");
+        return;
+    }
+    let on = PREPARED.load(Ordering::Acquire) == frame + 1;
+    stat(if on { ST_ON } else { ST_OFF });
+    configure(api, &fg, frame, on);
 }
 
 /// After a present through the frame generation swap chain, given the
@@ -1081,7 +1156,22 @@ pub(crate) fn framegen_after_present(presented: Option<u32>) {
     let real_fps = (real - real_then) as f64 / seconds;
     let presented_fps = f64::from(presented.wrapping_sub(presented_then)) / seconds;
     let on = !CONTEXT.load(Ordering::Acquire).is_null() && !FAILED.load(Ordering::Relaxed);
-    tracing::info!(on, "ffx: frame generation: {real_fps:.1} real fps, {presented_fps:.1} fps presented");
+    let st: Vec<u64> = FG_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed)).collect();
+    let dt_ms = if st[ST_DT_N] > 0 { st[ST_DT_SUM_US] as f64 / st[ST_DT_N] as f64 / 1000.0 } else { 0.0 };
+    tracing::info!(
+        on,
+        fg_on = st[ST_ON],
+        fg_off = st[ST_OFF],
+        prepare_refused = st[ST_PREPARE_FAILED],
+        prepare_left_out = st[ST_PREPARE_SKIPPED],
+        extra_upscales = st[ST_EXTRA_UPSCALE],
+        configure_refused = st[ST_CONFIGURE_REFUSED],
+        camera_resets = st[ST_CAMERA_RESET],
+        f8 = st[ST_F8],
+        dt_ms = format_args!("{dt_ms:.1}"),
+        dt_max_ms = format_args!("{:.1}", st[ST_DT_MAX_US] as f64 / 1000.0),
+        "ffx: frame generation: {real_fps:.1} real fps, {presented_fps:.1} fps presented"
+    );
     PRESENTED_FPS.store(presented_fps.to_bits(), Ordering::Relaxed);
     *PRESENTED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     *since = Some((std::time::Instant::now(), real, presented));
