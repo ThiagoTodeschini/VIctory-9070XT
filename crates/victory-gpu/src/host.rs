@@ -1068,6 +1068,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             ),
             None => {}
         }
+        // With device-removed data on, say where the card stopped here too:
+        // a thread other than the submitting one may be first to find the
+        // device gone, and it ends the run before the submission reports.
+        if dred_on() || dred_light() || dred_faults() {
+            text.push_str(&host.removal_data(&[]));
+        }
     }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
@@ -1294,6 +1300,21 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Host direct queue GPU timestamp frequency in ticks per second, if non-zero.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: plain D3D12 command queue query.
+        unsafe { self.queue.GetTimestampFrequency() }.ok().filter(|&f| f > 0)
+    }
+
+    /// Host async compute queue GPU timestamp frequency in ticks per second, if non-zero.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn compute_timestamp_frequency(&self) -> Option<u64> {
+        let cq = self.compute_queue.as_ref()?;
+        // SAFETY: plain D3D12 command queue query.
+        unsafe { cq.GetTimestampFrequency() }.ok().filter(|&f| f > 0)
+    }
+
     pub(crate) fn dxr_async_compute_wanted() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -2368,7 +2389,7 @@ fn card_budget() -> bool {
 /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
 #[cfg(feature = "diagnostics")]
-fn timing() -> bool {
+pub(crate) fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
 }
@@ -6587,6 +6608,24 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        // Native RT (as VIctory-Fast 2472db10): the heaps' records make the
+        // title's TLAS views, and a TLAS slot first made there is a
+        // placeholder that the replay below initialises in this submission.
+        // So with it on that round ends before the replay, not after, and
+        // the views are brought up to the structures' addresses first: one
+        // made again finds its slot before the replay takes those to
+        // initialise, and an address this submission's builds change shows
+        // from the next one on, when the build is queued ahead of it.
+        let mut heaps_synced = Some(heaps_synced);
+        if crate::dxr::enabled() {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced.take());
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+            crate::descriptor::make_waiting();
+            crate::descriptor::with_view_heap(|h| h.refresh_tlas());
+            stage.next("submit: the native RT replay");
+        }
         let mut dxr = crate::dxr::record_submission(self, runs, &mut lists, &mut firsts);
         let batches = dxr.as_mut().map(crate::dxr::DxrSubmission::take_async_batches).unwrap_or_default();
         let mut check_start = lists.len();
@@ -6597,14 +6636,15 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
-        if crate::dxr::enabled() { crate::descriptor::with_view_heap(|h| h.refresh_tlas()); }
+        if let Some(heaps_synced) = heaps_synced.take() {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7852,10 +7892,12 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.kept_shadows.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.dxr_ops.is_empty())
             {
                 return false;
             }
