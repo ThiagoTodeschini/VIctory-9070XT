@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Its program name holds one of `VICTORY_SKIP_NAMES` ([`user_skipped`]).
+    #[cfg(windows)]
+    pub(crate) skip: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -152,11 +155,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let name = (names_on() || !skip_names().is_empty()).then(|| program_name(bytes).unwrap_or_default());
             if names_on() {
-                tracing::info!(stage, hash = &full.to_hex()[..16], name = program_name(bytes).unwrap_or_default(), "shader name");
+                tracing::info!(stage, hash = &full.to_hex()[..16], name = name.as_deref().unwrap_or(""), "shader name");
             }
+            #[cfg(windows)]
+            let skip = name.as_deref().is_some_and(|n| !n.is_empty() && skip_names().iter().any(|s| n.contains(s.as_str())));
             Arc::new(Shader {
                 stage,
+                #[cfg(windows)]
+                skip,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -560,7 +568,29 @@ pub(crate) fn user_skipped(this: This) -> bool {
         }
         v
     });
-    !hashes.is_empty() && !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
+    if this.is_null() {
+        return false;
+    }
+    let shaders = &pipeline(this).shaders;
+    shaders.iter().any(|s| s.skip) || (!hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)))
+}
+
+/// `VICTORY_SKIP_NAMES=<part>,<part>`: as `VICTORY_SKIP_PROGRAMS`, for every
+/// shader whose program name holds one of these (`CS_RaytracingResolve`).
+fn skip_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let v: Vec<String> = std::env::var("VICTORY_SKIP_NAMES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_owned())
+            .filter(|n| n.len() >= 4)
+            .collect();
+        if !v.is_empty() {
+            tracing::info!(?v, "VICTORY_SKIP_NAMES: programs with these names are left out");
+        }
+        v
+    })
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
