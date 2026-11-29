@@ -103,6 +103,45 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// `VICTORY_LOG_SHADER_NAMES=1`: every new shader container's stage, hash and
+/// program name (`CS_...`, `PS_...`) in the log, to tell which program a
+/// hash is (investigating a picture fault).
+fn names_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOG_SHADER_NAMES").is_some_and(|v| v == "1"))
+}
+
+/// The first program name in a container: a run of letters, digits and `_`
+/// that starts with one to three capitals and `S_` (after any `lib:`).
+fn program_name(bytes: &[u8]) -> Option<String> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';
+    let mut i = 0;
+    while i < bytes.len() {
+        if !ok(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && ok(bytes[i]) {
+            i += 1;
+        }
+        let run = &bytes[start..i];
+        if run.len() < 6 || run.len() > 160 {
+            continue;
+        }
+        let run = std::str::from_utf8(run).ok()?;
+        let name = run.rsplit(':').next().unwrap_or(run);
+        if let Some(at) = name.find("S_")
+            && (1..=3).contains(&at)
+            && name[..at].bytes().all(|b| b.is_ascii_uppercase())
+            && name.len() > at + 4
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -113,6 +152,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if names_on() {
+                tracing::info!(stage, hash = &full.to_hex()[..16], name = program_name(bytes).unwrap_or_default(), "shader name");
+            }
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -497,6 +539,28 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// `VICTORY_SKIP_PROGRAMS=<hash>,<hash>`: draws and dispatches of pipelines
+/// with one of these shaders (16 hex digits, as `VICTORY_LOG_SHADER_NAMES`
+/// logs them) are left out, in any build: to find which program draws a
+/// fault in the picture. Unset: none.
+#[cfg(windows)]
+pub(crate) fn user_skipped(this: This) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        let v: Vec<String> = std::env::var("VICTORY_SKIP_PROGRAMS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16)
+            .collect();
+        if !v.is_empty() {
+            tracing::info!(?v, "VICTORY_SKIP_PROGRAMS: these programs are left out");
+        }
+        v
+    });
+    !hashes.is_empty() && !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
