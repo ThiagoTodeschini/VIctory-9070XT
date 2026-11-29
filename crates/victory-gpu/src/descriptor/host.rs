@@ -2605,12 +2605,16 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
+        let view = view_at(key as u32, (key >> 32) as u32);
+        match &view {
+            Some(view) => null_for(view, self.at(index)),
             None => null_view(self.at(index)),
         }
         self.put(index);
-        self.clear_twin(index);
+        match &view {
+            Some(view) => self.clear_or_null_tlas_twin(index, view),
+            None => self.clear_twin(index),
+        }
         self.keep(index, None);
     }
 
@@ -2894,8 +2898,28 @@ impl HostHeap {
             null_for(view, self.at(index));
         }
         self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
+        if kept.is_none() {
+            self.clear_or_null_tlas_twin(index, view);
+        } else {
+            self.twin_made(index, twinned(view));
+        }
         self.keep(index, kept.flatten());
+    }
+
+    /// The raw twin of slot `index` when its view `view` could not be made,
+    /// or is null again. Native RT (as VIctory-Fast 2472db10): a TLAS view's
+    /// twin names the empty TLAS, as the slot itself does ([`null_like`]), so
+    /// that the two-pass trace through the twin never reads a buffer view;
+    /// any other view's twin is a null buffer view ([`HostHeap::clear_twin`]).
+    fn clear_or_null_tlas_twin(&self, index: u32, view: &View) {
+        if is_tlas_srv(view)
+            && let Some(twin) = self.twin(index)
+        {
+            null_for(view, twin);
+            self.twin_made(index, true);
+        } else {
+            self.clear_twin(index);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3528,7 +3552,11 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            if kept.is_none() && !self.sampler {
+                self.clear_or_null_tlas_twin(index, &view);
+            } else {
+                self.twin_made(index, kept.is_some() && twinned(&view));
+            }
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -5236,6 +5264,28 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A texture view that reads zeros with the dimension (and mip and array
 /// counts) of the title's description `words`; 2D if it names none.
 fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // Native RT (as VIctory-Fast 2472db10): a TLAS view that cannot be made
+    // names the empty TLAS, never a texture: a ray query through a view of
+    // another kind is undefined, through no instances it finds nothing.
+    if words[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 && crate::dxr::enabled() {
+        let Some(host) = host() else { return };
+        let location = crate::dxr::empty_tlas_srv().map_or(0, |(va, _)| va);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: location },
+            },
+        };
+        // SAFETY: a slot of our heap; the empty TLAS is kept by the native
+        // RT manager for the run (or the address is 0: a null structure).
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+        }
+        return;
+    }
     const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
