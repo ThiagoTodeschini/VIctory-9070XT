@@ -1826,12 +1826,21 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_DXR_NORMALS && crate::dxr::enabled() {
+                    if srv && slot == victory_shader::emit::SLOT_DXR_NORMALS {
+                        // Ours (as VIctory-Fast 2472db10): the normals table
+                        // of the lifted RayQuery shaders, a root view in the
+                        // host signature too (`pipeline::host`: `ours`).
                         let address = crate::dxr::normals_gpu_va();
-                        // SAFETY: the native RT manager keeps the normals allocation alive.
-                        unsafe {
-                            if compute { l.SetComputeRootShaderResourceView(param, address); }
-                            else { l.SetGraphicsRootShaderResourceView(param, address); }
+                        // (Not a null address: a root view has no size, and a
+                        // read through address 0 faults on the card.)
+                        if address != 0 {
+                            // SAFETY: the native RT manager keeps the normals allocation alive.
+                            unsafe {
+                                if compute { l.SetComputeRootShaderResourceView(param, address); }
+                                else { l.SetGraphicsRootShaderResourceView(param, address); }
+                            }
+                        } else {
+                            once!("native RT: no normals table for a lifted shader's root view");
                         }
                         continue;
                     }
