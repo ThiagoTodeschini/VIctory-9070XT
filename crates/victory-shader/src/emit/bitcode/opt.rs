@@ -87,6 +87,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// Inline ray tracing (`RayQuery` or `RaytracingAccelerationStructure`).
+    pub raytracing_tier_1_1: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -175,7 +177,7 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             *a = f(*a);
             *b = f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Alloca(_, v) | Op::Load(v) => *v = f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             *a = f(*a);
             *b = f(*b);
@@ -695,6 +697,67 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
+    /// `Some(handle)` when `i` reads a `RayQuery`'s state
+    /// (`dx.op.rayQuery_State*`; the handle is `args[1]`).
+    fn rq_read(&self, i: u32) -> Option<Option<V>> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rayQuery_State")
+            .then(|| args.get(1).copied())
+    }
+
+    /// `Some(handle)` when `i` changes a `RayQuery`'s state (every other
+    /// `dx.op.rayQuery_*`: `TraceRayInline`, `Proceed`, `Abort`, `Commit*`).
+    fn rq_mut(&self, i: u32) -> Option<Option<V>> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let name = &self.funcs[*f as usize].name;
+        (name.starts_with("dx.op.rayQuery_") && !name.starts_with("dx.op.rayQuery_State"))
+            .then(|| args.get(1).copied())
+    }
+
+    /// Whether every path from `def_blk` to the entry of `cur_blk` (loop
+    /// back-edges through `cur_blk` included) is free of `RayQuery`
+    /// mutators of `rq` (port of maren-halv/VIctory-Fast 2472db10).
+    fn rq_path_clean(
+        rq: Option<V>,
+        def_blk: usize,
+        cur_blk: usize,
+        preds: &[Vec<usize>],
+        block_rq_muts: &[Vec<Option<V>>],
+        cache: &mut HashMap<(Option<V>, usize, usize), bool>,
+    ) -> bool {
+        if def_blk == cur_blk {
+            return true;
+        }
+        if let Some(&ok) = cache.get(&(rq, def_blk, cur_blk)) {
+            return ok;
+        }
+        let mut visited = vec![false; preds.len()];
+        // `cur_blk` is not marked first, so cycles back into it check it.
+        let mut stack: Vec<usize> = preds[cur_blk].clone();
+        while let Some(x) = stack.pop() {
+            if x == def_blk || visited[x] {
+                continue;
+            }
+            visited[x] = true;
+            if block_rq_muts[x]
+                .iter()
+                .any(|m| m.is_none() || rq.is_none() || *m == rq)
+            {
+                cache.insert((rq, def_blk, cur_blk), false);
+                return false;
+            }
+            stack.extend_from_slice(&preds[x]);
+        }
+        cache.insert((rq, def_blk, cur_blk), true);
+        true
+    }
+
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
@@ -718,7 +781,7 @@ impl Module {
                 }
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
-            Op::Phi(_) => Effect::Lanes,
+            Op::Phi(_) | Op::Alloca(..) => Effect::Lanes,
             Op::Call(f, _) => effects[*f as usize],
         }
     }
@@ -802,6 +865,34 @@ impl Module {
                 }
             }
         }
+        // Native RT (port of maren-halv/VIctory-Fast 2472db10, opt.rs):
+        // a `rayQuery_State*` read in a block dominated by the same read,
+        // with no `rayQuery_*` mutator of its handle on any path between
+        // them, is that read. AMD's driver gives a re-read of a candidate's
+        // state in another block a different value (VIctory-Fast's own
+        // `gpu_rayquery_fno_speculative_state_vars_and_dynamic_flags`
+        // fails without it). Only modules with `rayQuery_*` calls take
+        // this path, so every other translation is as before.
+        let has_rq = passes & LOADS != 0
+            && self.funcs.iter().any(|f| f.name.starts_with("dx.op.rayQuery_"));
+        let mut block_rq_muts: Vec<Vec<Option<V>>> = Vec::new();
+        if has_rq {
+            block_rq_muts = vec![Vec::new(); self.blocks.len()];
+            for &b in &tree.order {
+                for &i in &self.blocks[b].body {
+                    if let Some(rq) = self.rq_mut(i) {
+                        let rq = rq.map(|v| resolve(&repl, v));
+                        if !block_rq_muts[b].contains(&rq) {
+                            block_rq_muts[b].push(rq);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rq_clean_cache: HashMap<(Option<V>, usize, usize), bool> = HashMap::new();
+        let mut rq_dom_known: HashMap<Key, (V, usize)> = HashMap::new();
+        let mut rq_local: HashMap<Key, (V, Option<V>)> = HashMap::new();
+        let mut rq_mut_in_cur: Vec<Option<V>> = Vec::new();
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
@@ -811,15 +902,25 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Vec<(Key, Option<(V, usize)>)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, rq_undo, learned) => {
                     for k in keys {
                         known.remove(&k);
+                    }
+                    for (k, prev) in rq_undo.into_iter().rev() {
+                        match prev {
+                            Some(v) => {
+                                rq_dom_known.insert(k, v);
+                            }
+                            None => {
+                                rq_dom_known.remove(&k);
+                            }
+                        }
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -847,6 +948,8 @@ impl Module {
                 None => v,
             };
             read.clear();
+            rq_local.clear();
+            rq_mut_in_cur.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -913,6 +1016,39 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
+                if has_rq
+                    && let Some(rq) = self.rq_read(i)
+                    && let Some(key) = self.key(i)
+                {
+                    if let Some(&(first, _)) = rq_local.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    let mut_in_cur = rq_mut_in_cur
+                        .iter()
+                        .any(|m| m.is_none() || rq.is_none() || *m == rq);
+                    if !mut_in_cur
+                        && let Some(&(first, def_blk)) = rq_dom_known.get(&key)
+                        && Self::rq_path_clean(
+                            rq,
+                            def_blk,
+                            b,
+                            &tree.preds,
+                            &block_rq_muts,
+                            &mut rq_clean_cache,
+                        )
+                    {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    rq_local.insert(key, (V::Inst(i), rq));
+                }
+                if has_rq && let Some(rq) = self.rq_mut(i) {
+                    rq_mut_in_cur.push(rq);
+                    rq_local.retain(|_, (_, r)| !(rq.is_none() || r.is_none() || *r == rq));
+                }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
@@ -936,7 +1072,12 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            let mut rq_undo = Vec::new();
+            for (k, (v, _)) in rq_local.drain() {
+                let prev = rq_dom_known.insert(k.clone(), (v, b));
+                rq_undo.push((k, prev));
+            }
+            steps.push(Step::Leave(added, rq_undo, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1100,13 +1241,18 @@ impl Module {
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 if name.starts_with("wave") || name.starts_with("quad") {
                     u.wave_ops = true;
+                } else if name.starts_with("allocateRayQuery") || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name == "createHandleFromHeap" {
                     match args.get(2).and_then(|&s| self.int_k(s)) {
                         Some((_, 0)) => u.heap_views = true,
                         _ => u.heap_samplers = true,
                     }
                 } else if name == "annotateHandle" {
-                    u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                    if let Some((kind, _)) = annotation(V::Inst(i)) {
+                        u.rovs |= kind & 0x2000 != 0;
+                        u.raytracing_tier_1_1 |= (kind & 0xff) == 16;
+                    }
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {

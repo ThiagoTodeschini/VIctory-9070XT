@@ -945,6 +945,13 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
+        // Native RT (port of maren-halv/VIctory-Fast 2472db10): a missing
+        // base is reported first, so a compute access through a computed
+        // pointer falls back to title memory ([`Self::by_address`]) as in
+        // VIctory-Fast. Off, the order (and so the translation) is fgfix's.
+        if crate::emit::native_rt() || crate::emit::native_rt_active() {
+            s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
+        }
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
         }
