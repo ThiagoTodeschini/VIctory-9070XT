@@ -319,9 +319,23 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether new memory is also made with `CREATE_NOT_RESIDENT` and made
+/// resident with `MakeResident` before the mapping wait ([`mapped`]): only for
+/// `VICTORY_WAIT_RESIDENT=1`. Otherwise memory is resident at creation and only
+/// its mapping is waited for. On an RX 9070 XT the `MakeResident` path (~85
+/// calls a second, up to 210 ms each) was the prime suspect of a 0x50 bugcheck
+/// in amdkmdag.sys (port of FrozenGuy7/VIctory-RAZDA-NV bd5d2130); the mapping
+/// wait alone is what fixed the 2026-11-25 losses.
+fn make_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        wait_resident() && matches!(std::env::var("VICTORY_WAIT_RESIDENT").ok().as_deref().map(str::trim), Some("1"))
+    })
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if make_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -437,7 +451,7 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if !wait_resident() {
+    if !make_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
