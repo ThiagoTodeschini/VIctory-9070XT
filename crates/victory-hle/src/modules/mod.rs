@@ -12,6 +12,8 @@
 mod affinity;
 #[cfg(windows)]
 pub mod apu;
+#[cfg(windows)]
+pub mod bvh_builder;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
@@ -65,6 +67,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     ];
     #[cfg(windows)]
     all.push(apu::module());
+    #[cfg(windows)]
+    if victory_gpu::dxr::enabled() {
+        all.push(bvh_builder::module());
+    }
     #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]
