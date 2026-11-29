@@ -124,7 +124,15 @@ impl Made {
     }
 }
 
+static TLAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn bump_buffer_view_cache_epoch() {
+    TLAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 pub(crate) struct HostHeap {
+    tlas_slots: Mutex<std::collections::BTreeMap<u32, View>>,
+    tlas_epoch: std::sync::atomic::AtomicU64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -1289,6 +1297,7 @@ impl TextureQueue {
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
 pub(crate) fn is_texture_view(view: &View) -> bool {
+    if is_tlas_srv(view) { return false; }
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
         View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
@@ -1332,6 +1341,9 @@ fn view_stride(view: &View) -> Option<u32> {
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
 fn view_kind(view: &View) -> u32 {
+    if is_tlas_srv(view) && let View::Shader(_, Some(d)) = view {
+        return crate::dxr::tlas_meta_base(u64::from(d[4]) | (u64::from(d[5]) << 32));
+    }
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     match view_elements(view) {
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
@@ -1388,9 +1400,18 @@ fn off_elements(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins
     }
 }
 
+/// Native RT (port of maren-halv/VIctory-Fast 2472db10).
+fn is_tlas_srv_desc(view: &View) -> bool {
+    matches!(view, View::Shader(0, Some(d)) if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+}
+fn is_tlas_srv(view: &View) -> bool {
+    is_tlas_srv_desc(view) && crate::dxr::enabled()
+}
+
 /// Whether `view` has a raw twin when its host slot is made ([`raw_twins`]):
 /// a buffer view or a constant buffer's.
 fn twinned(view: &View) -> bool {
+    if is_tlas_srv(view) { return true; }
     matches!(view, View::Constant(..)) || view_elements(view).is_some()
 }
 
@@ -1760,6 +1781,8 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
+            tlas_slots: Mutex::new(Default::default()),
+            tlas_epoch: Default::default(),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2733,6 +2756,7 @@ impl HostHeap {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
+            Some(v) if is_tlas_srv(v) => false,
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
                 OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -2799,6 +2823,12 @@ impl HostHeap {
                 textures.remove(slot);
             }
         }
+        if crate::dxr::requested() {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = view.filter(|v| is_tlas_srv(v)) {
+                slots.insert(index, v.clone());
+            } else { slots.remove(&index); }
+        }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         if let Some((_, _, data)) = &self.strides
@@ -2836,6 +2866,23 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+    }
+
+    /// Native RT (port of maren-halv/VIctory-Fast 2472db10).
+    pub(crate) fn refresh_tlas(&self) {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let epoch = TLAS_EPOCH.load(Acquire);
+        if self.tlas_epoch.swap(epoch, AcqRel) == epoch { return; }
+        let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (index, view) in slots {
+            let _slot = self.made.lock(index);
+            if self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index) != Some(&view) { continue; }
+            self.make_at(index, &view);
+            if let Some((_, _, data)) = &self.strides && index < victory_shader::emit::SLOT_STRIDES_COUNT {
+                // SAFETY: mapped stride table, protected by the descriptor slot lock.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(view_kind(&view)) };
+            }
         }
     }
 
@@ -4394,6 +4441,11 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// Native RT (port of maren-halv/VIctory-Fast 2472db10).
+fn twin_tlas_va(guest_tlas_va: u64) -> Option<u64> {
+    crate::dxr::resolve_mirror_tlas_va(guest_tlas_va)
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -4435,6 +4487,48 @@ fn make_twinned(
             Some(Some(shadow.buffer.clone()))
         }
         View::Shader(resource, desc) => {
+            if *resource == 0
+                && let Some(desc) = desc
+                && desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+                && crate::dxr::enabled()
+            {
+                let guest_tlas_va = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+                let Some((host_tlas_gpu_va, slab_buf)) = crate::dxr::tlas_srv(guest_tlas_va) else {
+                    return None;
+                };
+                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                            Location: host_tlas_gpu_va,
+                        },
+                    },
+                };
+                // SAFETY: a slot of our heap; `slab_buf` is kept alive via `self.keep`.
+                unsafe {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc), at);
+                }
+                if let Some(twin) = twin {
+                    let twin_va = twin_tlas_va(guest_tlas_va).unwrap_or(host_tlas_gpu_va);
+                    let twin_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                Location: twin_va,
+                            },
+                        },
+                    };
+                    // SAFETY: twin slot of our heap for 2-pass hardware FrontBackTrack (`ARCH-13`).
+                    unsafe {
+                        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&twin_desc), twin);
+                    }
+                }
+                return Some(Some(slab_buf));
+            }
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;

@@ -1273,6 +1273,21 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
 }
 
+/// Native RT (port of maren-halv/VIctory-Fast 2472db10's helper, adapted
+/// to this fork's journal): a number that grows whenever `[start, end)` is
+/// written, the latest asking that found any of its pages written. Memory
+/// the journal cannot vouch for gets a new number each call, so geometry
+/// there is always treated as changed. Only `dxr` calls it.
+pub(crate) fn range_write_epoch(start: usize, end: usize) -> u64 {
+    // The journal records monotonic write numbers for guarded pages. If it
+    // cannot vouch for the span, force a different geometry key each time.
+    static UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 63);
+    writes(start, end, guarded(start, end)).map_or_else(
+        || UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        |(_, pages)| pages.into_iter().map(|(_, epoch)| epoch).max().unwrap_or(0),
+    )
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the

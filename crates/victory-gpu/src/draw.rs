@@ -1826,6 +1826,15 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_DXR_NORMALS && crate::dxr::enabled() {
+                        let address = crate::dxr::normals_gpu_va();
+                        // SAFETY: the native RT manager keeps the normals allocation alive.
+                        unsafe {
+                            if compute { l.SetComputeRootShaderResourceView(param, address); }
+                            else { l.SetGraphicsRootShaderResourceView(param, address); }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.

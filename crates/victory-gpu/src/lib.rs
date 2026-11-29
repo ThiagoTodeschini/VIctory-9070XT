@@ -45,6 +45,8 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
 pub mod external;
 #[cfg(windows)]
 pub mod ffx;

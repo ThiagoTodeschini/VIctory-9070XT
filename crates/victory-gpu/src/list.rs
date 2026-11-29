@@ -185,6 +185,21 @@ pub(crate) fn forget_host_bindings(this: This) {
     with_state(this, |_, state| state.forget_host());
 }
 
+/// Native RT (port of maren-halv/VIctory-Fast 2472db10): queues a DXR
+/// acceleration-structure op on the host list behind `this`, or, for a
+/// thin list not yet given one, when it is.
+#[cfg(windows)]
+pub(crate) fn queue_dxr_op(this: This, op: crate::dxr::DxrOp) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(list) = host_list(this) {
+        list.push_dxr_op(op);
+        return;
+    }
+    thin::defer(this, Box::new(move |back| { if let Some(list) = host_list(back) { list.push_dxr_op(op); } }));
+}
+
 /// The host list behind a title list, if there is a host GPU.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {

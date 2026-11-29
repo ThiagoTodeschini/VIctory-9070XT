@@ -37,6 +37,22 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
+    /// Dedicated async compute queue for DXR AS builds/refits/normals/upgrades/compactions.
+    compute_queue: Option<ID3D12CommandQueue>,
+    /// Cross-queue fence signalled on `DirectQ` (`queue`) before `compute_queue` reads
+    /// skinned VBs, instance buffers, or BVH4 rehydration buffers.
+    skin_fence: Option<ID3D12Fence>,
+    skin_fence_val: std::sync::atomic::AtomicU64,
+    /// Cross-queue fence signalled on `compute_queue` after DXR builds/upgrades/compactions.
+    dxr_fence: Option<ID3D12Fence>,
+    dxr_fence_val: std::sync::atomic::AtomicU64,
+    /// Event handle for CPU waiting on `dxr_fence` during `dxr::finish_submission`.
+    dxr_event: Mutex<HANDLE>,
+    /// Highest `dxr_fence` value that blocks Direct shaders and has not yet been waited on by `queue`.
+    pending_dxr_fence: std::sync::atomic::AtomicU64,
+    /// Highest `dxr_fence` value that `queue` has already issued `Wait` for.
+    direct_waited_dxr_fence: std::sync::atomic::AtomicU64,
+
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -1208,6 +1224,22 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let compute_queue: Option<ID3D12CommandQueue> = (crate::dxr::requested() && Host::dxr_async_compute_wanted()).then(|| device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })
+            .ok()).flatten();
+        let (skin_fence, dxr_fence) = if compute_queue.is_some() {
+            (
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok(),
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok(),
+            )
+        } else {
+            (None, None)
+        };
+        let dxr_event = if dxr_fence.is_some() { CreateEventW(None, false, false, None)? } else { HANDLE::default() };
+
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -1246,6 +1278,15 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            compute_queue,
+            skin_fence,
+            skin_fence_val: std::sync::atomic::AtomicU64::new(0),
+            dxr_fence,
+            dxr_fence_val: std::sync::atomic::AtomicU64::new(0),
+            dxr_event: Mutex::new(dxr_event),
+            pending_dxr_fence: std::sync::atomic::AtomicU64::new(0),
+            direct_waited_dxr_fence: std::sync::atomic::AtomicU64::new(0),
+
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -1253,6 +1294,269 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    pub(crate) fn dxr_async_compute_wanted() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_DXR_ASYNC_COMPUTE").is_none_or(|v| v != "0")
+        })
+    }
+
+    pub(crate) fn dxr_async_compute(&self) -> bool {
+        Self::dxr_async_compute_wanted()
+            && self.compute_queue.is_some()
+            && self.skin_fence.is_some()
+            && self.dxr_fence.is_some()
+    }
+
+    pub(crate) fn dxr_fence_completed(&self) -> u64 {
+        let Some(f) = self.dxr_fence.as_ref() else {
+            return u64::MAX;
+        };
+        // SAFETY: plain D3D12 fence query.
+        unsafe { f.GetCompletedValue() }
+    }
+
+    pub(crate) fn wait_dxr_fence_cpu(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        let Some(f) = self.dxr_fence.as_ref() else {
+            return;
+        };
+        // SAFETY: plain D3D12 fence completion check.
+        if unsafe { f.GetCompletedValue() } >= target {
+            return;
+        }
+        let ev = self.dxr_event.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by `dxr_event` mutex; live fence and event handle.
+        unsafe {
+            if f.GetCompletedValue() < target {
+                match f.SetEventOnCompletion(target, *ev) {
+                    Ok(()) => {
+                        WaitForSingleObject(*ev, INFINITE);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, target, "host: dxr_fence SetEventOnCompletion failed");
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait_dxr_fence_on_direct(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        let already = self.direct_waited_dxr_fence.load(Ordering::Acquire);
+        if target <= already {
+            let _ = self.pending_dxr_fence.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                Some(if p <= already { 0 } else { p })
+            });
+            return;
+        }
+        let Some(dxr_fence) = self.dxr_fence.as_ref() else {
+            return;
+        };
+        // SAFETY: valid Direct queue and live cross-queue fence.
+        if let Err(e) = unsafe { self.queue.Wait(dxr_fence, target) } {
+            tracing::warn!(error = %e, target, "host: DirectQ.Wait(&dxr_fence) failed");
+        } else {
+            self.direct_waited_dxr_fence.fetch_max(target, Ordering::AcqRel);
+            let _ = self.pending_dxr_fence.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                Some(if p <= target { 0 } else { p })
+            });
+        }
+    }
+
+    fn wait_pending_dxr_on_direct(&self) {
+        let pending = self.pending_dxr_fence.load(Ordering::Acquire);
+        if pending > 0 {
+            self.wait_dxr_fence_on_direct(pending);
+        }
+    }
+
+    fn submit_dxr_compute(
+        &self,
+        compute_lists: &[Option<ID3D12CommandList>],
+        wait_direct: bool,
+        blocks_direct_shaders: bool,
+    ) -> Option<u64> {
+        if compute_lists.is_empty() {
+            return None;
+        }
+        let (Some(cq), Some(skin_f), Some(dxr_f)) = (
+            self.compute_queue.as_ref(),
+            self.skin_fence.as_ref(),
+            self.dxr_fence.as_ref(),
+        ) else {
+            return None;
+        };
+        // SAFETY: closed `COMPUTE` lists and live cross-queue fences under `self.submitted`.
+        unsafe {
+            if wait_direct {
+                let skin_val = self.skin_fence_val.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Err(e) = self.queue.Signal(skin_f, skin_val) {
+                    tracing::warn!(error = %e, skin_val, "host: DirectQ.Signal(&skin_fence) failed");
+                }
+                if let Err(e) = cq.Wait(skin_f, skin_val) {
+                    tracing::warn!(error = %e, skin_val, "host: ComputeQ.Wait(&skin_fence) failed");
+                }
+            }
+            cq.ExecuteCommandLists(compute_lists);
+            let dxr_val = self.dxr_fence_val.fetch_add(1, Ordering::AcqRel) + 1;
+            if let Err(e) = cq.Signal(dxr_f, dxr_val) {
+                tracing::warn!(error = %e, dxr_val, "host: ComputeQ.Signal(&dxr_fence) failed");
+                return None;
+            }
+            if blocks_direct_shaders {
+                self.pending_dxr_fence.fetch_max(dxr_val, Ordering::AcqRel);
+            }
+            Some(dxr_val)
+        }
+    }
+
+    unsafe fn execute_with_dxr_async(
+        &self,
+        runs: &[&HostList],
+        lists: &[Option<ID3D12CommandList>],
+        firsts: &[usize],
+        check_start: usize,
+        needs_heaps: bool,
+        async_batches: &[crate::dxr::DxrAsyncBatch],
+    ) -> u64 {
+        if async_batches.is_empty() {
+            if needs_heaps && runs.iter().any(|r| r.has_bound_pipelines()) {
+                self.wait_pending_dxr_on_direct();
+            }
+            if !lists.is_empty() {
+                // SAFETY: caller guarantees closed Direct command lists.
+                unsafe { self.queue.ExecuteCommandLists(lists) };
+            }
+            return 0;
+        }
+
+        let mut direct_cursor = 0usize;
+        let mut next_run_idx = 0usize;
+        let mut max_dxr_val = 0u64;
+        let mut need_postbuild_wait = 0u64;
+        let check_bound = check_start.min(lists.len());
+
+        // 1. Pre-run DXR batches (`after_run == None`): run after `card.sync` / front stamps
+        //    and overlap with `runs` when `blocks_direct_shaders == false`.
+        let mut pre_waited_direct = false;
+        for batch in async_batches.iter().filter(|b| b.after_run.is_none()) {
+            let pre_end = firsts.first().copied().unwrap_or(check_bound).min(lists.len());
+            if direct_cursor < pre_end {
+                // SAFETY: closed Direct command lists.
+                unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..pre_end]) };
+                direct_cursor = pre_end;
+            }
+            let wait_direct = !pre_waited_direct;
+            pre_waited_direct = true;
+            if let Some(val) = self.submit_dxr_compute(&batch.lists, wait_direct, batch.blocks_direct_shaders) {
+                max_dxr_val = max_dxr_val.max(val);
+                if batch.wrote_guest_postbuild {
+                    need_postbuild_wait = need_postbuild_wait.max(val);
+                }
+            }
+        }
+
+        // 2. Per-run DXR batches (`after_run == Some(run_idx)`): execute preceding Direct runs,
+        //    signal `skin_fence`, and dispatch the DXR ops on `compute_queue`.
+        for batch in async_batches.iter().filter(|b| b.after_run.is_some()) {
+            let run_idx = batch.after_run.unwrap();
+            let run_end = firsts.get(run_idx + 1).copied().unwrap_or(check_bound).min(lists.len());
+            let end_run = (run_idx + 1).min(runs.len());
+            if next_run_idx < end_run && runs[next_run_idx..end_run].iter().any(|r| r.has_bound_pipelines()) {
+                self.wait_pending_dxr_on_direct();
+            }
+            next_run_idx = end_run;
+            if direct_cursor < run_end {
+                // SAFETY: closed Direct command lists.
+                unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..run_end]) };
+                direct_cursor = run_end;
+            }
+            if let Some(val) = self.submit_dxr_compute(&batch.lists, true, batch.blocks_direct_shaders) {
+                max_dxr_val = max_dxr_val.max(val);
+                if batch.wrote_guest_postbuild {
+                    need_postbuild_wait = need_postbuild_wait.max(val);
+                }
+            }
+        }
+
+        // 3. Trailing Direct runs, `card.check`, and diagnostic trailing stamps.
+        if next_run_idx < runs.len() && runs[next_run_idx..].iter().any(|r| r.has_bound_pipelines()) {
+            self.wait_pending_dxr_on_direct();
+        }
+        if need_postbuild_wait > 0 {
+            if direct_cursor < check_bound {
+                // SAFETY: closed Direct command lists.
+                unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..check_bound]) };
+                direct_cursor = check_bound;
+            }
+            self.wait_dxr_fence_on_direct(need_postbuild_wait);
+        }
+        if direct_cursor < lists.len() {
+            // SAFETY: closed Direct command lists.
+            unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..]) };
+        }
+        max_dxr_val
+    }
+
+    pub(crate) fn raytracing_tier_1_1(&self) -> bool {
+        static TIER11: OnceLock<bool> = OnceLock::new();
+        *TIER11.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS5,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let has_device5 = self.device.cast::<ID3D12Device5>().is_ok();
+            let supported = ok
+                && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+                && has_device5;
+            tracing::info!(
+                supported,
+                tier = options.RaytracingTier.0,
+                has_device5,
+                "host DXR Tier 1.1 support (VICTORY_NATIVE_RT)"
+            );
+            supported
+        })
+    }
+
+    pub(crate) fn make_compute_prelude(&self) -> Option<Prelude> {
+        // SAFETY: plain object creation.
+        let made: windows::core::Result<Prelude> = unsafe {
+            (|| {
+                let allocator: ID3D12CommandAllocator =
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    &allocator,
+                    None,
+                )?;
+                list.Close()?;
+                Ok((allocator, list))
+            })()
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host compute list for DXR prelude");
+                None
+            }
+        }
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1520,7 +1824,7 @@ pub(crate) struct HostList {
 }
 
 /// A list's prelude: an allocator and a closed list.
-type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+pub(crate) type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -2718,6 +3022,8 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    dxr_ops: Vec<crate::dxr::DxrOp>,
+    kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3104,6 +3410,7 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    dxr: Option<crate::dxr::DxrSubmission>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -3120,6 +3427,7 @@ struct Sent {
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
 struct Flight {
+    dxr: Option<crate::dxr::DxrSubmission>,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -4558,7 +4866,7 @@ impl Host {
 
     /// An allocator and a closed list for a prelude: `shared`, the list's
     /// own allocator ([`shared_prelude`]), or one of its own.
-    fn make_prelude(&self, shared: Option<&ID3D12CommandAllocator>) -> Option<Prelude> {
+    pub(crate) fn make_prelude(&self, shared: Option<&ID3D12CommandAllocator>) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -5488,6 +5796,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    if let Some(sub) = flight.dxr.take() { crate::dxr::finish_submission(sub); }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -5764,6 +6073,7 @@ impl Host {
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
+                dxr: sent.dxr,
                 number: sent.number,
                 fence: *target,
                 lists,
@@ -5819,6 +6129,7 @@ impl Host {
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
+                dxr: sent.dxr,
                 number,
                 fence: *target,
                 lists: Vec::new(),
@@ -5962,6 +6273,7 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
+                    if let Some(sub) = flight.dxr.take() { crate::dxr::finish_submission(sub); }
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
@@ -6275,6 +6587,9 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        let mut dxr = crate::dxr::record_submission(self, runs, &mut lists, &mut firsts);
+        let batches = dxr.as_mut().map(crate::dxr::DxrSubmission::take_async_batches).unwrap_or_default();
+        let mut check_start = lists.len();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             marks.push((lists.len(), crate::copystat::Timed::Compare));
@@ -6289,6 +6604,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        if crate::dxr::enabled() { crate::descriptor::with_view_heap(|h| h.refresh_tlas()); }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -6304,6 +6620,7 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
+            check_start += 1;
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -6314,14 +6631,21 @@ impl Host {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
+            check_start += 1;
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                if crate::dxr::enabled() && self.dxr_async_compute() {
+                    let fence = self.execute_with_dxr_async(runs, &lists, &firsts, check_start, true, &batches);
+                    if let Some(sub) = dxr.as_mut() { sub.set_dxr_fence_val(fence); }
+                    crate::dxr::note_submitted_dxr_fence(fence);
+                } else {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -6346,6 +6670,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                dxr,
                 number: this_submission,
                 card,
                 back,
@@ -6361,7 +6686,7 @@ impl Host {
         // (Each list on its own: a run's prelude, which brings its copies up
         // to date, apart from the run's commands; the compare apart from the
         // last run.)
-        let groups: Vec<(&[Option<ID3D12CommandList>], crate::copystat::Timed)> = if timing() {
+        let groups: Vec<(&[Option<ID3D12CommandList>], crate::copystat::Timed)> = if timing() && !crate::dxr::enabled() {
             marks
                 .iter()
                 .zip(marks.iter().skip(1).map(|m| m.0).chain([lists.len()]))
@@ -6379,7 +6704,11 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if crate::dxr::enabled() && self.dxr_async_compute() {
+                    let fence = self.execute_with_dxr_async(runs, &lists, &firsts, check_start, true, &batches);
+                    if let Some(sub) = dxr.as_mut() { sub.set_dxr_fence_val(fence); }
+                    crate::dxr::note_submitted_dxr_fence(fence);
+                } else { self.queue.ExecuteCommandLists(group); }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -6433,6 +6762,7 @@ impl Host {
             }
             let _ = (_i, started);
         }
+        if let Some(sub) = dxr { crate::dxr::finish_submission(sub); }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -6804,6 +7134,36 @@ impl Host {
 }
 
 impl HostList {
+    pub(crate) fn has_dxr_ops(&self) -> bool {
+        !self.deferred().dxr_ops.is_empty()
+    }
+
+    pub(crate) fn has_bound_pipelines(&self) -> bool {
+        !self.deferred().bound.is_empty()
+    }
+
+    pub(crate) fn push_dxr_op(&self, op: crate::dxr::DxrOp) {
+        crate::dxr::prepare_list_op(self, &op);
+        self.deferred().dxr_ops.push(op);
+    }
+
+    pub(crate) fn dxr_ops(&self) -> Vec<crate::dxr::DxrOp> {
+        self.deferred().dxr_ops.clone()
+    }
+
+    pub(crate) fn keep_shadow(&self, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        let mut deferred = self.deferred();
+        if !deferred
+            .kept_shadows
+            .iter()
+            .rev()
+            .take(16)
+            .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
+        {
+            deferred.kept_shadows.push(shadow);
+        }
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -9264,6 +9624,11 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+pub(crate) fn copy_mapped_ok(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) -> bool {
+    if title_dst { crate::watch::writing(dst as usize, len); }
+    len == 0 || read(src, dst, len)
+}
+
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     let _census = crate::census::tag();
     #[cfg(feature = "diagnostics")]
@@ -9895,6 +10260,7 @@ impl Meter {
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
+            if crate::dxr::enabled() { crate::dxr::log_stats(frames); }
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);

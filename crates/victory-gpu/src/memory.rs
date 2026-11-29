@@ -131,6 +131,7 @@ pub(crate) enum Use {
 
 /// A page of title memory in an arena.
 struct Held {
+    pinned: u32,
     /// Where in the arena's memory, and the arena's place in `copies`.
     at: usize,
     copy: usize,
@@ -419,11 +420,45 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held { pinned: 0, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
+    /// Native RT (port of maren-halv/VIctory-Fast 2472db10).
+    fn release_extracted_range(&mut self, dest_va: u64, size: u64) -> usize {
+        if dest_va == 0 || size == 0 {
+            return 0;
+        }
+        let mut release_len = size;
+        if let Some(packed) = self.packed.remove(&dest_va) {
+            release_len = release_len.max(packed.len);
+            let p_first = dest_va / PAGE;
+            let p_last = (dest_va.saturating_add(packed.len) - 1) / PAGE;
+            for page in p_first..=p_last {
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.owners = held.owners.saturating_sub(1);
+                }
+            }
+            self.stats.gone += 1;
+        }
+        let first = dest_va / PAGE;
+        let last = (dest_va.saturating_add(release_len) - 1) / PAGE;
+        let mut released = 0;
+        for page in first..=last {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.pinned = held.pinned.saturating_sub(1);
+                if held.owners == 0 && held.pinned == 0 && held.theirs {
+                    self.free.push((held.copy, held.at));
+                    self.pages.remove(&page);
+                    // SAFETY: page directory entry under the memory lock.
+                    unsafe { self.entry(page).write_volatile(0) };
+                    released += 1;
+                }
+            }
+        }
+        released
+    }
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
@@ -431,7 +466,7 @@ impl Memory {
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
+            if held.owners == 0 && held.pinned == 0 && held.theirs {
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
@@ -952,6 +987,48 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         }
     }
     changed
+}
+
+/// Native RT (port of maren-halv/VIctory-Fast 2472db10).
+fn ephemeral_release_gate(native_rt: bool, suppress_builder: bool, bvh_builder_env: bool) -> bool {
+    native_rt && suppress_builder && !bvh_builder_env
+}
+
+fn bvh_builder_active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+fn ephemeral_release_allowed() -> bool {
+    ephemeral_release_gate(
+        crate::dxr::enabled(),
+        crate::dxr::suppress_builder(),
+        bvh_builder_active(),
+    )
+}
+
+pub(crate) fn pin_extracted(dest_va: u64, size: u64) {
+    if dest_va == 0 || size == 0 || !ephemeral_release_allowed() {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    let first = dest_va / PAGE;
+    let last = (dest_va.saturating_add(size) - 1) / PAGE;
+    for page in first..=last {
+        if let Some(held) = m.pages.get_mut(&page) {
+            held.pinned = held.pinned.saturating_add(1);
+        }
+    }
+}
+
+pub(crate) fn release_extracted(dest_va: u64, size: u64) {
+    if dest_va == 0 || size == 0 || !ephemeral_release_allowed() {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    m.release_extracted_range(dest_va, size);
 }
 
 /// Before a draw whose shader reads title memory by address: what its

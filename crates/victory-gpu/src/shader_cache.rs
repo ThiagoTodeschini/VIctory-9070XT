@@ -144,6 +144,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::size_own_handle() {
             bytes.extend_from_slice(b"VICTORY_SIZE_OWN_HANDLE=1");
         }
+        if victory_shader::emit::native_rt() {
+            bytes.extend_from_slice(b"DXR-1.1");
+            bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -166,7 +170,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_container;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -177,8 +181,16 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
+fn translate_container(c: &[u8]) -> Result<HostShader, String> {
+    let run = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    if victory_shader::emit::native_rt() {
+        let id = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader_id(&id[..16], run)
+    } else { run() }
+}
+
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_container;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),

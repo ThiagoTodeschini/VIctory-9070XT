@@ -5174,7 +5174,8 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let removed = buffers().remove(&(start, resource));
+    if crate::dxr::requested() && let Some(entry) = removed { crate::dxr::evict_range(start, entry.end.saturating_sub(start)); }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
