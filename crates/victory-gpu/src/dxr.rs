@@ -2606,13 +2606,22 @@ pub(crate) fn evict_range(start: u64, len: u64) {
         .copied()
         .filter(|&k| k != EMPTY_TLAS_KEY && k >= lo && k < hi)
         .collect();
+    let mut tlas_gone = false;
     for key in dead_keys {
         if let Some(old) = map.remove(&key) {
             if old.kind == AsKind::Blas {
                 state.remove_blas_hash(key);
+            } else {
+                tlas_gone = true;
             }
             state.retire_as(&old);
         }
+    }
+    // (This fork: the title's heap slots that name a TLAS gone here are made
+    // again before the next replay, `HostHeap::refresh_tlas`, so that none
+    // goes on naming the slice let go.)
+    if tlas_gone {
+        crate::descriptor::host::bump_buffer_view_cache_epoch();
     }
 }
 

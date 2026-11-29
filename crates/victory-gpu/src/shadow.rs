@@ -5175,7 +5175,16 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = buffers().remove(&(start, resource));
-    if crate::dxr::requested() && let Some(entry) = removed { crate::dxr::evict_range(start, entry.end.saturating_sub(start)); }
+    // Native RT (as VIctory-Fast 2472db10): only what the host built over a
+    // buffer it had a copy of goes with it. A released buffer that never had
+    // one says nothing of the acceleration structures the title keeps at its
+    // addresses: the title lets go of the buffer object and goes on naming
+    // them in its instances (they came back as "missing BLAS" in the world).
+    if crate::dxr::enabled()
+        && let Some(shadow) = removed.and_then(|entry| entry.shadow)
+    {
+        crate::dxr::evict_range(shadow.start, shadow.len);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
