@@ -1337,6 +1337,15 @@ impl Host {
         unsafe { f.GetCompletedValue() }
     }
 
+    /// Native RT (as VIctory-Fast da834fef): the value the submissions'
+    /// own fence has reached on the card ([`Host::submit`] signals it with
+    /// the count of submissions; `crate::dxr::note_submitted_direct_fence`
+    /// is told each). What the native RT let go waits for it.
+    pub(crate) fn direct_fence_completed(&self) -> u64 {
+        // SAFETY: plain D3D12 fence query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     pub(crate) fn wait_dxr_fence_cpu(&self, target: u64) {
         if target == 0 {
             return;
@@ -1472,7 +1481,21 @@ impl Host {
                 unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..pre_end]) };
                 direct_cursor = pre_end;
             }
-            let wait_direct = !pre_waited_direct;
+            // (As VIctory-Fast da834fef: a batch that writes the normals
+            // table runs behind the submissions sent before this one, which
+            // may still read it.)
+            if batch.writes_normals
+                && let Some(cq) = self.compute_queue.as_ref()
+            {
+                let last_direct = crate::dxr::submitted_direct_fence();
+                if last_direct > 0
+                    // SAFETY: the compute queue and the submissions' fence are live.
+                    && let Err(e) = unsafe { cq.Wait(&self.fence, last_direct) }
+                {
+                    tracing::warn!(error = %e, last_direct, "host: ComputeQ.Wait(&direct_fence) failed");
+                }
+            }
+            let wait_direct = !pre_waited_direct || batch.writes_normals;
             pre_waited_direct = true;
             if let Some(val) = self.submit_dxr_compute(&batch.lists, wait_direct, batch.blocks_direct_shaders) {
                 max_dxr_val = max_dxr_val.max(val);
@@ -5954,6 +5977,9 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    if crate::dxr::enabled() {
+                        crate::dxr::note_submitted_direct_fence(*submitted);
+                    }
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6689,6 +6715,11 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            // Native RT (as VIctory-Fast da834fef `card_sent_at`): what it
+            // lets go from here on waits for this submission to have run.
+            if crate::dxr::enabled() {
+                crate::dxr::note_submitted_direct_fence(*submitted);
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6754,6 +6785,9 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                if crate::dxr::enabled() {
+                    crate::dxr::note_submitted_direct_fence(*submitted);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -7184,6 +7218,11 @@ impl HostList {
 
     pub(crate) fn push_dxr_op(&self, op: crate::dxr::DxrOp) {
         crate::dxr::prepare_list_op(self, &op);
+        // (As VIctory-Fast da834fef: memory made ready ahead of the builder's
+        // dispatches is all of this op; nothing of it is replayed.)
+        if matches!(op, crate::dxr::DxrOp::PremapMemory { .. }) {
+            return;
+        }
         self.deferred().dxr_ops.push(op);
     }
 
@@ -10249,6 +10288,11 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        // Native RT (as VIctory-Fast da834fef): what it let go is given back
+        // only some presented frames later.
+        if crate::dxr::enabled() {
+            crate::dxr::note_present();
+        }
         frame_times();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]

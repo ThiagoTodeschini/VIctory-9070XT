@@ -120,6 +120,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+// Native RT (as VIctory-Fast da834fef): the audit of lifted ray loops, for
+// tools; translation does not call it.
+pub use rayquery_lift::{BvhLoopAudit, BvhShaderAudit, audit_bvh_program};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
@@ -413,8 +416,13 @@ pub fn native_rt_fbt_two_pass() -> bool {
 
 /// Optional `InstanceInclusionMask` bitmask tagging `TRIANGLE_CULL_DISABLE` instances for
 /// exact 3-pass mask-split `FrontBackTrack` (`VICTORY_NATIVE_RT_FBT_SPLIT_MASK`, accepts
-/// hex like `0x02`, decimal, `1` -> `0x80`, or `0` to disable; default `0x02` pairing with
-/// `VICTORY_NATIVE_RT_CULL_MASK=tag:0x02`). Part of the translation: the shader cache keys on it.
+/// hex like `0x02`, decimal, `1` -> `0x80`, or `0` to disable; default `0` so no guest mask
+/// bit — such as bit `0x02` used by `CS_ScreenProbes_TraceRays_BVH_*` `0xDA` — is hijacked).
+/// Part of the translation: the shader cache keys on it.
+///
+/// (As VIctory-Fast da834fef, which had `0x02` at 2472db10: the host's side,
+/// `VICTORY_NATIVE_RT_CULL_MASK` in `victory-gpu`'s `dxr.rs`, tags no instance by default
+/// either. Only read with native RT on: [`host_settings`] and the lifted ray loops.)
 pub fn native_rt_fbt_split_mask() -> u8 {
     #[cfg(test)]
     if let Some(m) = lower::test_native_rt_fbt_split_mask() {
@@ -432,7 +440,7 @@ pub fn native_rt_fbt_split_mask() -> u8 {
 
 fn parse_fbt_split_mask(raw: Option<&str>) -> u8 {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return 0x02;
+        return 0;
     };
     let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).ok()

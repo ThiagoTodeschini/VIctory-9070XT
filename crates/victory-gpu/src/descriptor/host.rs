@@ -130,6 +130,34 @@ pub(crate) fn bump_buffer_view_cache_epoch() {
     TLAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Native RT (as VIctory-Fast da834fef `invalidate_tlas_va`): the host
+/// structure of the title's TLAS at `guest_tlas_va`, or its mirror, has
+/// another address, and the title's slots that show it name the old one.
+///
+/// VIctory-Fast keeps which slots show which TLAS and makes those again at
+/// once. Here every TLAS slot of the title's is made again before the next
+/// submission's replay ([`HostHeap::refresh_tlas`]), as this fork did when a
+/// TLAS moved: the slots are not written while lists sent before may still
+/// read them through an address nothing has built yet, and until then they
+/// name the slice let go, which is kept for some presented frames more.
+pub(crate) fn invalidate_tlas_va(_guest_tlas_va: u64) {
+    bump_buffer_view_cache_epoch();
+}
+
+/// Native RT (as VIctory-Fast da834fef `invalidate_tlas_meta_base`): the
+/// TLAS that had the base `evicted_base` in the normals table
+/// (`crate::dxr::tlas_meta_base`) lost it to another. The title's slots that
+/// still have that word in the table of strides read none from here on,
+/// not the other TLAS's instances.
+///
+/// (VIctory-Fast also drops the views its lists keep from one recording to
+/// the next; ours are made, and their word written, in each recording.)
+pub(crate) fn invalidate_tlas_meta_base(evicted_base: u32) {
+    if evicted_base != 0 {
+        let _ = super::with_view_heap(|heap| heap.clear_evicted_tlas_strides(evicted_base));
+    }
+}
+
 pub(crate) struct HostHeap {
     tlas_slots: Mutex<std::collections::BTreeMap<u32, View>>,
     tlas_epoch: std::sync::atomic::AtomicU64,
@@ -2925,6 +2953,49 @@ impl HostHeap {
         }
     }
 
+    /// Native RT (as VIctory-Fast da834fef): of the title's slots that show
+    /// a TLAS, those whose word in the table of strides is still
+    /// `evicted_base`, a base in the normals table that now is another
+    /// TLAS's ([`invalidate_tlas_meta_base`]), have none: a hit through such
+    /// a slot gets the normal of a TLAS without a base, not one out of the
+    /// other's instances. How many.
+    ///
+    /// (VIctory-Fast keeps the word of every slot it wrote one for, dynamic
+    /// ones too; here the title's slots are known, [`HostHeap::note_buffer`],
+    /// and a table's dynamic slot keeps its word until the table is made
+    /// again. No slot's lock is taken: the caller may hold one, and the new
+    /// owner's slot is written only after it has the base.)
+    pub(crate) fn clear_evicted_tlas_strides(&self, evicted_base: u32) -> usize {
+        if self.sampler || evicted_base == 0 {
+            return 0;
+        }
+        let Some((_, _, data)) = &self.strides else {
+            return 0;
+        };
+        let slots: Vec<u32> = self
+            .tlas_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .filter(|&index| index < victory_shader::emit::SLOT_STRIDES_COUNT)
+            .collect();
+        let mut cleared = 0;
+        for index in slots {
+            // SAFETY: inside the mapped table of strides; a dword shaders
+            // read while we write, as in `note_buffer` (a TLAS view's word is
+            // its base alone: it has no stride).
+            unsafe {
+                let word = (*data as *mut u32).add(index as usize);
+                if word.read_volatile() == evicted_base {
+                    word.write_volatile(0);
+                    cleared += 1;
+                }
+            }
+        }
+        cleared
+    }
+
     /// The raw twin of slot `index` when its view `view` could not be made,
     /// or is null again. Native RT (as VIctory-Fast 2472db10): a TLAS view's
     /// twin names the empty TLAS, as the slot itself does ([`null_like`]), so
@@ -5553,6 +5624,48 @@ mod tests {
         let last = at + 2 * (SLOT_STRIDES_COUNT as usize - 1);
         assert_eq!(table[last..], [0x1234_5600, 0x42]);
         assert_eq!(table[..at].iter().filter(|&&w| w != 0xdead_beef).count(), 0, "the strides untouched");
+    }
+
+    /// Native RT: a base in the normals table that went to another TLAS is
+    /// taken out of the words of the title's TLAS slots that still had it,
+    /// and of no other slot.
+    #[test]
+    fn a_normals_base_given_away_leaves_the_tlas_slots_that_had_it() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let Some((_, _, data)) = heap.strides.as_ref() else {
+            return;
+        };
+        let word = |index: usize| (*data as *mut u32).wrapping_add(index);
+        const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let tlas = |address: u32| {
+            let mut desc = [0u32; 10];
+            (desc[1], desc[4], desc[5]) = (STRUCTURE, address, 1);
+            View::Shader(0, Some(desc))
+        };
+        let stride = victory_shader::emit::DXR_NORMALS_TLAS_STRIDE;
+        let (given, other) = (1 + stride, 1);
+        {
+            let mut slots = heap.tlas_slots.lock().unwrap();
+            slots.insert(1, tlas(0x1000));
+            slots.insert(2, tlas(0x2000));
+            slots.insert(4, tlas(0x1000));
+        }
+        // SAFETY: inside the table's mapping; nothing else uses this heap.
+        unsafe {
+            word(1).write_volatile(given);
+            word(2).write_volatile(other);
+            // Not a TLAS slot: a buffer view's stride that happens to be the same number.
+            word(3).write_volatile(given);
+            word(4).write_volatile(given);
+        }
+        assert_eq!(heap.clear_evicted_tlas_strides(0), 0);
+        assert_eq!(heap.clear_evicted_tlas_strides(given), 2);
+        // SAFETY: as above.
+        let words = unsafe { [1, 2, 3, 4].map(|i| word(i).read_volatile()) };
+        assert_eq!(words, [0, other, given, 0]);
+        assert_eq!(heap.clear_evicted_tlas_strides(given), 0);
     }
 
     /// Typed buffer views of integer formats are marked in the table of

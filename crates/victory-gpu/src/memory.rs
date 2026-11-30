@@ -1031,6 +1031,90 @@ pub(crate) fn release_extracted(dest_va: u64, size: u64) {
     m.release_extracted_range(dest_va, size);
 }
 
+/// Native RT (as VIctory-Fast da834fef `premap_range`): the pages of
+/// `[start_va, start_va + size_bytes)` that have no place yet are given one
+/// ([`Memory::map`]) and go up when `list` is submitted, before the host's
+/// own program reads a structure out of them (`crate::dxr`, static
+/// structures). A page that has a place is left as it is: what the builder
+/// unpacked there on the card is not written over by title memory. How many
+/// pages came.
+pub(crate) fn premap_range(list: &HostList, start_va: u64, size_bytes: u64) -> usize {
+    premap_range_with_write(list, start_va, size_bytes, false)
+}
+
+/// [`premap_range`]; `writable` (where the builder's rehydration stores, as
+/// the title's call names it before the dispatches are recorded): a page of
+/// the range that is in a title buffer's copy takes the builder's stores
+/// from here on ([`Memory::opens`]), and that copy's bytes of the range are
+/// brought up to date with `list`.
+///
+/// (VIctory-Fast's also frees the directory entries of title buffers that
+/// are gone and packs its arenas here; this fork's memory by address has
+/// neither: an entry only ever goes from empty to filled, and an arena
+/// stays.)
+///
+/// This fork: a page that comes here for the packed structure title memory
+/// has at `start_va` is held for it alone, as when [`ready`] is the first
+/// to come to that structure. Else the pages made ready here ahead of the
+/// builder's dispatch would stay when the structure goes ([`Memory::gone`],
+/// [`release_extracted`]): VIctory-Fast gives them back by age, which this
+/// fork does not.
+pub(crate) fn premap_range_with_write(list: &HostList, start_va: u64, size_bytes: u64, writable: bool) -> usize {
+    if start_va == 0 || size_bytes == 0 {
+        return 0;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else {
+        return 0;
+    };
+    // (Before the first draw that reads by address: pages are born in a
+    // frame, [`Memory::hold`].)
+    if m.frame == u64::MAX {
+        m.frame = crate::frame::current();
+    }
+    let clamped = size_bytes.min(PACKED);
+    let end = start_va.saturating_add(clamped);
+    let theirs_to = crate::texture::committed(start_va as *const u8, 8)
+        .then(|| m.packed_at(start_va))
+        .flatten()
+        .map(|(len, _)| (start_va + len - 1) / PAGE);
+    let mut mapped = 0;
+    let mut touched = false;
+    for page in start_va / PAGE..=(end - 1) / PAGE {
+        if m.copy_of(page).is_none() && m.map(page) {
+            // (If a submission's asking stands: the entry counts as written
+            // after it.)
+            crate::watch::wrote(m.entry(page) as usize, 8);
+            if let Some(held) = m.pages.get_mut(&page) {
+                held.theirs |= theirs_to.is_some_and(|last| page <= last);
+                m.bring(page, page + 1);
+            }
+            mapped += 1;
+            touched = true;
+        }
+        if writable
+            && !m.pages.contains_key(&page)
+            && let Some(n) = m.copy_of(page)
+        {
+            m.opens(page * PAGE);
+            let shadow = m.copies[n].clone();
+            let from = start_va.max(page * PAGE);
+            let to = end.min((page + 1) * PAGE);
+            if to > from {
+                shadow.refresh(list, from, to - from);
+            }
+            touched = true;
+        }
+    }
+    if touched {
+        m.bring_up(list);
+    }
+    mapped
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the

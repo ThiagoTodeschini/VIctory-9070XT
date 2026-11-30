@@ -1617,9 +1617,14 @@ thread_local! {
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 /// Whether `FrontBackTrack` uses 2 pure HW `FORCE_OPAQUE` passes against the HostHeap
-/// twin-slot cull-enabled Mirror TLAS (`VICTORY_NATIVE_RT_MIRROR_TLAS=0` disables and falls
-/// back to 3-pass `fbt_mask_split`; on by default when `raw_views() != 0`, `ARCH-13`).
+/// twin-slot cull-enabled Mirror TLAS (`VICTORY_NATIVE_RT_MIRROR_TLAS=1` enables;
+/// default OFF so `FrontBackTrack` uses exact single-pass primary-TLAS traversal).
 /// Part of the translation: [`host_settings`] keys on it.
+///
+/// (As VIctory-Fast da834fef, which had it on at 2472db10. The host's side reads the same
+/// switch with the same default, `mirror_tlas_enabled` in `victory-gpu`'s `dxr.rs`: with
+/// one side on and the other off the two passes would trace a mirror nobody builds. Only
+/// read with native RT on: [`host_settings`] and the lifted ray loops.)
 pub(super) fn native_rt_mirror_tlas_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_NATIVE_RT_MIRROR_TLAS.get() {
@@ -1627,7 +1632,7 @@ pub(super) fn native_rt_mirror_tlas_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_some_and(|v| v == "1")
     })
 }
 

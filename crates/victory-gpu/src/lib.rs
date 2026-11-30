@@ -46,6 +46,8 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod dxr;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod rt_diff;
 #[cfg(windows)]
 pub mod external;
 #[cfg(windows)]
