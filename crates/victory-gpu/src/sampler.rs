@@ -5,6 +5,45 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// `VICTORY_ANISOTROPY=<2 to 16>`: textures sampled across mips, bilinear
+/// both ways, are sampled anisotropically to that degree, and samplers that
+/// are anisotropic already to at least that degree. 0 without the switch:
+/// samplers as the title has them. The title's own setting for it is 0 as a
+/// Series S (`anisotropicFiltering` in its settings.xml): ground and walls
+/// seen at a slant are blurred where a PC's card has the samples to spare.
+pub(crate) fn anisotropy_asked() -> u32 {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let Ok(spec) = std::env::var("VICTORY_ANISOTROPY") else { return 0 };
+        match spec.trim().parse::<u32>() {
+            Ok(0) => 0,
+            Ok(n @ 2..=16) => {
+                tracing::info!(degree = n, "trilinear samplers are made anisotropic (VICTORY_ANISOTROPY)");
+                n
+            }
+            _ => {
+                eprintln!("VIctory: VICTORY_ANISOTROPY={spec}: expected a degree from 2 to 16, or 0 for the title's own");
+                0
+            }
+        }
+    })
+}
+
+/// A host filter and its degree of anisotropy with `asked` taken into
+/// account ([`anisotropy_asked`]): plain trilinear (0x15) becomes anisotropic
+/// (0x55), an anisotropic filter keeps the larger degree. Comparison, minimum
+/// and maximum samplers (the bits above the low seven), point filters and
+/// samplers without a linear mip filter stay as they are: those read depth,
+/// tables and targets, not surfaces at a slant.
+pub(crate) fn with_anisotropy(asked: u32, filter: u32, degree: u32) -> (u32, u32) {
+    match filter {
+        _ if asked < 2 => (filter, degree),
+        0x15 => (0x55, asked),
+        0x54 | 0x55 => (filter, degree.max(asked)),
+        _ => (filter, degree),
+    }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -54,8 +93,10 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
+        let (filter, anisotropy) =
+            with_anisotropy(anisotropy_asked(), reduction << 7 | filter, if aniso { self.anisotropy.clamp(1, 16) } else { 1 });
         D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
+            Filter: D3D12_FILTER(filter as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
@@ -65,11 +106,7 @@ impl Fields {
                 self.bias
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MaxAnisotropy: anisotropy,
             ComparisonFunc: if reduction == 1 {
                 D3D12_COMPARISON_FUNC(self.compare as i32)
             } else {
@@ -124,6 +161,22 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anisotropy_is_given_to_trilinear_samplers_only() {
+        // Off: everything as it is.
+        assert_eq!(with_anisotropy(0, 0x15, 1), (0x15, 1));
+        assert_eq!(with_anisotropy(1, 0x15, 1), (0x15, 1));
+        // Trilinear becomes anisotropic; an anisotropic one keeps the larger degree.
+        assert_eq!(with_anisotropy(16, 0x15, 1), (0x55, 16));
+        assert_eq!(with_anisotropy(8, 0x55, 4), (0x55, 8));
+        assert_eq!(with_anisotropy(8, 0x55, 16), (0x55, 16));
+        assert_eq!(with_anisotropy(8, 0x54, 2), (0x54, 8));
+        // Point, bilinear without linear mips, comparison, minimum and maximum stay.
+        for filter in [0x0, 0x1, 0x4, 0x5, 0x10, 0x14, 0x95, 0xd5, 0x115, 0x195] {
+            assert_eq!(with_anisotropy(16, filter, 1), (filter, 1), "{filter:#x}");
+        }
+    }
 
     #[test]
     fn console_descriptions_decode() {
