@@ -220,3 +220,66 @@ Achados da auditoria arquivo por arquivo contra o Fast (29/11, noite). Nenhum de
 - **Launcher de jogo:** `VIctory-data-avatar\Jogar Series S RT.bat` = o launcher de teste + `VICTORY_AMBIENT_RT=0.5,4`, FAST por padrão (argumento `SAFE` para o modo seguro), log `seriess-rt-<modo>-<data>.log`. Os valores da faixa ainda são o primeiro chute; ajustar a olho.
 - Próximos passos de código, em ordem de valor: item 3 (custo na placa), item 2 (cortes do modo FAST), item 4 (BLAS faltando).
 - **Memória do sistema:** depois de um reinício o arquivo de paginação volta a 8 GB e o limite de commit fica em 39,7 GB. Com Brave, Discord, ChatGPT e o Claude abertos, o jogo com RT deixa de 1 a 2 GB de commit livres (o RT usa uns 2,3 GB a mais); o Windows aumenta o arquivo de paginação sozinho quando chega perto. Fechar programas ou fixar um arquivo de paginação maior resolve.
+
+## Luz indireta: sincronização com o VIctory-Fast `da834fef` (30/11/2026, ramo `rt-luz`)
+
+Ramo `rt-luz` = `lod-corte` (`ffa347cd`) + `c6eb29c0` (o port) + `7b5774e0` (consertos da revisão). Worktree `VIctory-avatar-rtluz`, exe `target-rtluz\release\victory.exe`. Só commits locais.
+
+O dono reclamou que o RT estava feio: tudo o que não pegava sol direto ficava quase preto. O Fast tinha três commits depois da nossa base `2472db10` (`de676b85`, `d58a0062`, `da834fef`) que tratam disso. O código-fonte foi baixado com autorização dele (só fonte, nenhum binário).
+
+### O que entrou
+
+| Parte | Como |
+|---|---|
+| `dxr.rs`, `rayquery_lift.rs`, `rayquery_tests.rs`, `bvh_builder.rs`, `structure.rs` | mesclagem de 3 vias (nosso / `2472db10` / `da834fef`); 3 conflitos no `dxr.rs`, resolvidos para o Fast, mantendo o `bump_buffer_view_cache_epoch()` deste fork quando um TLAS sai |
+| `memory.rs`: `premap_range`, `premap_range_with_write` | refeitas sobre o diretório e as arenas do fork; a página da estrutura empacotada entra como `theirs` |
+| `descriptor/host.rs`: `invalidate_tlas_va`, `invalidate_tlas_meta_base` | a primeira avança a época (o `refresh_tlas` do fork refaz os slots no envio seguinte); a segunda é o novo `HostHeap::clear_evicted_tlas_strides` |
+| `host.rs` | `direct_fence_completed`; `note_submitted_direct_fence` nos três `Signal` do `submit` (só com o `Signal` ok); `note_present` em todo Present de sucesso; o lote que escreve as normais espera a fila direta; `push_dxr_op` não enfileira `PremapMemory` |
+| Padrões, como no Fast | `VICTORY_NATIVE_RT_MIRROR_TLAS` só liga com 1; `VICTORY_NATIVE_RT_FBT_SPLIT_MASK` passa a 0; tabela de normais com 64 TLAS e 128 MiB |
+| `rt_diff.rs` | só no build de diagnóstico e sem ganchos (não é chamado) |
+
+Ficou de fora: `evict_dead_copy`, compactação de arenas, `memory_load_dwords`, os ajustes de `land()`/`ready()` do `d58a0062` e os ganchos do `rt_diff`. Nenhum fez falta na imagem medida.
+
+### Conferido
+
+- `cargo test -p victory-shader` (com o `--skip` de sempre): 333 ok. `cargo test -p victory-gpu --lib`: 464 ok.
+- **RT desligado:** 25.694 de 25.694 traduções refeitas sobre o cache do exe anterior, 0 diferentes (com `c6eb29c0` e de novo com `7b5774e0`).
+- **RT ligado:** os mesmos 195 contêineres sem programa não traduzem, antes e depois.
+- No jogo: 14 rodadas com o exe novo (11 com `c6eb29c0`, 3 com `7b5774e0`), 0 erros, nenhuma queda. Sessão parada de 10 min: 36,2 fps reais, slab de AS constante em 272 MB (~160 MB livres), RAM privada 17,1 GB, `normals_oom=0`, nenhum `TLAS_META_SLOTS exhausted`.
+
+### Medido no jogo (Series S, mesmo save, posto de gasolina, janela de 60 s, fps reais)
+
+| Configuração | fps reais |
+|---|---|
+| Sem RT (exe de antes) | 38,2 |
+| RT, exe de antes, chaves do "RT mais fps" (com a faixa `VICTORY_AMBIENT_RT=0.5,4`) | 30,5 · 29,2 · 31,2 |
+| RT, exe de antes, sem a faixa | 31,5 |
+| RT, exe novo, com a faixa | 33,8 · 37,2 |
+| RT, exe novo, sem a faixa (`VICTORY_BVH_BUILDER=1`) | 36,1 · 36,3 · 35,4 · 36,5 |
+| RT, exe novo, chaves do Fast (`VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`) | 35,0 · 37,6 · 35,6 · 36,5 |
+
+- **Imagem:** antes, a lateral do carro, as rodas e o motorista na sombra eram uma silhueta preta; depois aparecem o emblema, as rodas, o rosto e o posto ao fundo. Capturas em `VIctory-data-avatar\rt-testes\capturas\luz-2026-11-30` (`luz-antes-cru.png`, `luz-depois-cru.png`, `luz-depois-fast.png`).
+- **Causa, pelo log:** `resident_as` na linha `native DXR per frame` era ~495 e passou a ~1.600. As BLAS estáticas do mundo saíam por inatividade e os raios não acertavam nada.
+- **Custo:** a espera da placa por quadro caiu de 16 a 20 ms para 6,5 a 11 ms. O RT passou a custar 2 a 4 fps neste ponto, em vez de ~8.
+- A faixa `VICTORY_AMBIENT_RT` deixou de ser necessária; sem ela a imagem nova fica mais natural.
+
+### Revisão independente (dois revisores Opus e um refutador)
+
+Oito pontos levantados, um confirmado (baixa): `note_present` só contava Present com `S_OK`, então com a janela minimizada nada do que o RT aposenta era devolvido. Consertado em `7b5774e0`, junto com três blindagens: `premap_rehydrate_batched` e a chamada no `bvh_builder` atrás de `dxr::enabled()`, a nota do fence só com `Signal` ok, e o despejo de `tlas_meta_base` atrás de `enabled()`.
+
+Riscos que a revisão não confirmou neste jogo e que só uma sessão longa em movimento mostra:
+- BLAS estáticas não saem mais por inatividade (é o que conserta a luz). `resident_as` subiu de 1.481 para 1.831 em 10 min parado, sem ocupar slab a mais.
+- Páginas pré-mapeadas de vértices/índices não voltam; limite de 3 GiB (`MOST`) e de 4.095 cópias. Medido: 2.200 a 3.400 páginas, 13 a 15 cópias.
+- `invalidate_tlas_va` só refaz os slots do maior heap de views (já era assim).
+
+### Launcher e ferramentas
+
+- Launcher novo: `VIctory-data-avatar\Jogar Series S RT luz nova.bat` (cópia do "RT mais fps" com o exe novo, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, sem a faixa). Os outros launchers não mudaram.
+- `rt-testes\medir-variante.ps1` ganhou `-AutoStart` (padrão 1): traz a janela do jogo para a frente, dá toques de Enter até o mundo carregar, mantém a tela ligada e maximiza. As rodadas não precisam mais de ninguém no PC.
+- `rt-testes\serie-luz.ps1`, `serie-luz-2.ps1`, `serie-luz-3.ps1`: compilação, conferência dos shaders e rodadas desta série. Resultados em `rt-testes\serie-luz-2026-11-30.txt`.
+
+### Não testado
+
+- Sessão longa andando pelo mapa com o exe novo.
+- RT com `VICTORY_WINDOWS_BAR_MB` (a queda de 30/11 06:41 continua sem causa isolada).
+- Minimizar e alt-tab com RT depois do conserto do `note_present`.
