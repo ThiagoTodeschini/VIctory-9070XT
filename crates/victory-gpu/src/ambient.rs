@@ -163,9 +163,68 @@ fn bounds() -> (f32, f32) {
     }
 }
 
+/// The numbers a file may give while the title runs, in this order.
+const TUNED_NAMES: [&str; 4] = ["level", "reflect", "alpha", "air"];
+/// A number's bits when the file does not give it (a NaN's: none read is it).
+const UNTUNED: u32 = u32::MAX;
+static TUNED: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(UNTUNED) }; 4];
+
+/// `name=number` lines, the names of [`TUNED_NAMES`]; anything else is left
+/// out, as a number below 0 or not finite is.
+fn parse_tuned(text: &str) -> [Option<f32>; 4] {
+    let mut read = [None; 4];
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once('=') else { continue };
+        if let Some(i) = TUNED_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name.trim())) {
+            read[i] = value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+        }
+    }
+    read
+}
+
+/// Finding these numbers with the picture in front of one
+/// (`VICTORY_AMBIENT_TUNE=<file>`; off without it, and then nothing here
+/// runs): the file's lines `level=`, `reflect=`, `alpha=` and `air=` are read
+/// again twice a second and stand, while they are there, for the share of
+/// `VICTORY_AMBIENT`, for `VICTORY_REFLECT_MOST`, `VICTORY_AMBIENT_ALPHA` and
+/// `VICTORY_AMBIENT_AIR`. A pass a switch left off at 0 comes on with a
+/// number from the file, and goes off with 0 there.
+fn tuned(which: usize) -> Option<f32> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static WATCHED: OnceLock<bool> = OnceLock::new();
+    let watched = *WATCHED.get_or_init(|| {
+        let Some(file) = std::env::var_os("VICTORY_AMBIENT_TUNE").filter(|f| !f.is_empty()) else {
+            return false;
+        };
+        tracing::info!(file = %std::path::Path::new(&file).display(), "the stand-in's numbers are read from a file twice a second (VICTORY_AMBIENT_TUNE)");
+        std::thread::Builder::new()
+            .name("victory-ambient-tune".into())
+            .spawn(move || {
+                loop {
+                    let read = parse_tuned(&std::fs::read_to_string(&file).unwrap_or_default());
+                    for (to, v) in TUNED.iter().zip(read) {
+                        to.store(v.map_or(UNTUNED, f32::to_bits), Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            })
+            .is_ok()
+    });
+    if !watched {
+        return None;
+    }
+    match TUNED[which].load(Relaxed) {
+        UNTUNED => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
+    if let Some(tuned) = tuned(3) {
+        return tuned;
+    }
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
@@ -253,6 +312,9 @@ fn frame_ms(role: Role) -> f32 {
 /// From ProjectLeonida/mandy ambient.rs (ce55bf1c; after lepotane/VIctory-leonida
 /// and maren-halv/VIctory-DXR 6c30d58), GPL-3.0.
 fn reflect_most() -> f32 {
+    if let Some(tuned) = tuned(1) {
+        return tuned;
+    }
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default();
@@ -267,6 +329,9 @@ fn reflect_most() -> f32 {
 /// `CS_SpatialFilterAlpha` by the pass that bounds the air's light.
 /// From ProjectLeonida/mandy 915f7654 (after KyleS98/VIctory-Neo a6e85c6), GPL-3.0.
 fn alpha() -> f32 {
+    if let Some(tuned) = tuned(2) {
+        return tuned;
+    }
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
@@ -671,7 +736,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let (level, constant) = match set() {
         Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
+        Set::Estimate(level) => (tuned(0).filter(|l| *l > 0.0).unwrap_or(level), 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
@@ -766,6 +831,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_of_numbers() {
+        assert_eq!(parse_tuned(""), [None; 4]);
+        assert_eq!(
+            parse_tuned("level=0.8\r\n reflect = 0.15 \nALPHA=1\nair=0\n"),
+            [Some(0.8), Some(0.15), Some(1.0), Some(0.0)]
+        );
+        // What is not a name or a number there is left out; the last line of a name counts.
+        assert_eq!(parse_tuned("reflect=-1\nalpha=nan\nshade=2\nlevel\nair=x"), [None; 4]);
+        assert_eq!(parse_tuned("reflect=0.5\nreflect=0.2")[1], Some(0.2));
+        // A number's bits are never those of "not given".
+        assert!(f32::from_bits(UNTUNED).is_nan());
+    }
 
     #[test]
     fn settings() {
