@@ -390,7 +390,7 @@ extern "system" fn rehydrate_batched_2x(
     // Pre-map all `Rehydrate` dest + geometry (`vb`/`ib`/`xf`) pages into `memory.rs`
     // BEFORE `XboxBvhBuilder` records `LeafRehydration` so the compute dispatch binds
     // the updated arena count (`USER_MEMORY_BASE[1]`) and never hits unmapped/read-only pages.
-    if !dxr::skip_builder_rt_off() {
+    if dxr::enabled() && !dxr::skip_builder_rt_off() {
         dxr::premap_rehydrate_batched(cmd_list, num_descs, descs, sizes);
     }
     let hr = dispatch_rehydrate_batched_2x(

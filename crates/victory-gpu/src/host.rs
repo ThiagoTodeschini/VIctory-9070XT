@@ -6781,13 +6781,12 @@ impl Host {
                     crate::dxr::note_submitted_dxr_fence(fence);
                 } else { self.queue.ExecuteCommandLists(group); }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
-                if crate::dxr::enabled() {
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                if signalled.is_ok() && crate::dxr::enabled() {
                     crate::dxr::note_submitted_direct_fence(*submitted);
                 }
+                let waited =
+                    signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -10288,11 +10287,6 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        // Native RT (as VIctory-Fast da834fef): what it let go is given back
-        // only some presented frames later.
-        if crate::dxr::enabled() {
-            crate::dxr::note_present();
-        }
         frame_times();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -10937,6 +10931,12 @@ impl Host {
             }
             if p.framegen {
                 crate::ffx::framegen_after_present(p.swap_chain.GetLastPresentCount().ok());
+            }
+            // Native RT (as VIctory-Fast da834fef): what it let go is given back
+            // only some presented frames later; every successful present counts,
+            // occluded ones included.
+            if status.is_ok() && crate::dxr::enabled() {
+                crate::dxr::note_present();
             }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {

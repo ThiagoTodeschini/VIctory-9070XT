@@ -3507,7 +3507,9 @@ pub(crate) fn tlas_meta_base(guest_tlas_va: u64) -> u32 {
         let (slots, next) = &mut *guard;
         tlas_meta_base_in(slots, next, guest_tlas_va)
     };
-    if let Some((slot, evicted_key)) = evicted {
+    if enabled()
+        && let Some((slot, evicted_key)) = evicted
+    {
         static EVICTIONS: AtomicU64 = AtomicU64::new(0);
         let n = EVICTIONS.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_multiple_of(64) {
@@ -4527,7 +4529,7 @@ pub fn premap_rehydrate_batched(
     descs: *const GuestBuildAsDesc,
     sizes: *const u64,
 ) {
-    if cmd_list.is_null() || descs.is_null() || num_descs == 0 {
+    if !enabled() || cmd_list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
     // SAFETY: caller passes `num_descs` descriptors (and optional `sizes` array).
