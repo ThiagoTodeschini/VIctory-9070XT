@@ -216,6 +216,7 @@ Achados da auditoria arquivo por arquivo contra o Fast (29/11, noite). Nenhum de
 ## Onde parou
 
 - O launcher `Testar RT nativo nosso S.bat` usa o exe release com todas as correções (`target-rt\release\victory.exe`, 29/11 19:12, igual ao commit `4f055a00`).
-- A imagem com RT nativo é a do Fast. Para não ter sombras pretas, usar a faixa: `rt-testes\Testar RT nativo - faixa.bat` (falta o dono do fork escolher os valores a olho).
+- A imagem com RT nativo é a do Fast. Para não ter sombras pretas, o dono do fork escolheu a faixa.
+- **Launcher de jogo:** `VIctory-data-avatar\Jogar Series S RT.bat` = o launcher de teste + `VICTORY_AMBIENT_RT=0.5,4`, FAST por padrão (argumento `SAFE` para o modo seguro), log `seriess-rt-<modo>-<data>.log`. Os valores da faixa ainda são o primeiro chute; ajustar a olho.
 - Próximos passos de código, em ordem de valor: item 3 (custo na placa), item 2 (cortes do modo FAST), item 4 (BLAS faltando).
 - **Memória do sistema:** depois de um reinício o arquivo de paginação volta a 8 GB e o limite de commit fica em 39,7 GB. Com Brave, Discord, ChatGPT e o Claude abertos, o jogo com RT deixa de 1 a 2 GB de commit livres (o RT usa uns 2,3 GB a mais); o Windows aumenta o arquivo de paginação sozinho quando chega perto. Fechar programas ou fixar um arquivo de paginação maior resolve.
