@@ -2902,8 +2902,27 @@ impl HostHeap {
             self.clear_or_null_tlas_twin(index, view);
         } else {
             self.twin_made(index, twinned(view));
+            self.write_tlas_word(index, view);
         }
         self.keep(index, kept.flatten());
+    }
+
+    /// Native RT (as VIctory-Fast 2472db10's `write_stride` in `make_at` and
+    /// `make_listed_cached`): the word of a TLAS view made at slot `index`
+    /// in the table of strides, its base in the normals table
+    /// ([`view_kind`]). [`HostHeap::note_buffer`] writes it for the title's
+    /// own slots; a table the draw makes afresh has its views in dynamic
+    /// slots, and a lifted shader that reaches its TLAS through such a table
+    /// reads the word at that slot. Nothing for any other view.
+    fn write_tlas_word(&self, index: u32, view: &View) {
+        if is_tlas_srv(view)
+            && let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapped table of strides; a dword shaders
+            // read while we write, as in `note_buffer`.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(view_kind(view)) };
+        }
     }
 
     /// The raw twin of slot `index` when its view `view` could not be made,
@@ -2971,6 +2990,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
+            self.write_tlas_word(index, &made.view);
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })

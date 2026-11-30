@@ -3268,7 +3268,7 @@ impl<'a> Lower<'a> {
                 };
                 if let Some(slot_ptr) = self.ray_group_tlas_slot[rl.rq_group] {
                     let base = self
-                        .slot_word(&tlas_src)
+                        .slot_word(&tlas_src, true)
                         .map_err(|w| unsupported(offset, w))?
                         .unwrap_or_else(|| self.s.m.i32(0));
                     let next = if let Some(act) = active_ray {
@@ -4497,7 +4497,7 @@ impl<'a> Lower<'a> {
         };
         if let Some(load) = tlas_site {
             let tlas_src = Source::Loaded { load, first: 0 };
-            self.slot_word(&tlas_src)
+            self.slot_word(&tlas_src, true)
                 .map_err(|w| unsupported(offset, w))
         } else if let Some(slot_ptr) = self.ray_group_tlas_slot[rq_group] {
             Ok(Some(self.s.m.load(self.cur, slot_ptr)))
@@ -10029,7 +10029,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -10040,7 +10040,7 @@ impl<'a> Lower<'a> {
     /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -10089,7 +10089,16 @@ impl<'a> Lower<'a> {
         Ok(h)
     }
 
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    /// The host's word for the view `src` names, by heap slot ([`Self::slot_stride`]).
+    ///
+    /// `tlas`: asked by a native RT site for a TLAS view's word (its base in
+    /// the normals table). The title also reaches its TLAS through a
+    /// descriptor table (CS_RaytraceVBuffer does), and a table view's heap
+    /// index is its host slot as well, so with native RT those are read too
+    /// (as VIctory-Fast 2472db10's `slot_word(.., allow_table)`, which reads
+    /// the same host table through a root view of its own). Without this the
+    /// base is 0 and every hit's normal is the fallback (0, 0, 1).
+    fn slot_word(&mut self, src: &Source, tlas: bool) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -10097,7 +10106,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
+            .is_some_and(|p| {
+                p.root == RootType::ResourceHeap
+                    || (tlas && p.root == RootType::Table && super::native_rt_active())
+            });
         if !heap {
             return Ok(None);
         }
