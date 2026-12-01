@@ -263,7 +263,7 @@ Ficou de fora: `evict_dead_copy`, compactação de arenas, `memory_load_dwords`,
 - **Imagem:** antes, a lateral do carro, as rodas e o motorista na sombra eram uma silhueta preta; depois aparecem o emblema, as rodas, o rosto e o posto ao fundo. Capturas em `VIctory-data-avatar\rt-testes\capturas\luz-2026-11-30` (`luz-antes-cru.png`, `luz-depois-cru.png`, `luz-depois-fast.png`).
 - **Causa, pelo log:** `resident_as` na linha `native DXR per frame` era ~495 e passou a ~1.600. As BLAS estáticas do mundo saíam por inatividade e os raios não acertavam nada.
 - **Custo:** a espera da placa por quadro caiu de 16 a 20 ms para 6,5 a 11 ms. O RT passou a custar 2 a 4 fps neste ponto, em vez de ~8.
-- A faixa `VICTORY_AMBIENT_RT` deixou de ser necessária; sem ela a imagem nova fica mais natural.
+- A faixa `VICTORY_AMBIENT_RT` deixou de ser necessária ao ar livre; sem ela a imagem nova fica mais natural. Em interiores ela (ou o substituto ligado) continua necessária: sem os dois, as janelas estouram em branco (ver "Launcher e ferramentas").
 
 ### Revisão independente (dois revisores Opus e um refutador)
 
@@ -276,7 +276,7 @@ Riscos que a revisão não confirmou neste jogo e que só uma sessão longa em m
 
 ### Launcher e ferramentas
 
-- Launcher novo: `VIctory-data-avatar\Jogar Series S RT luz nova.bat` (cópia do "RT mais fps" com o exe novo, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, sem a faixa). Os outros launchers não mudaram.
+- Launcher novo: `VIctory-data-avatar\Jogar Series S RT luz nova.bat` (cópia do "RT mais fps" com o exe novo). Começou com as chaves do Fast (`VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, sem a faixa), validadas num único ponto ao ar livre; dentro de uma casa elas estouravam as janelas em branco, com clarão, névoa branca e riscos de lente. Passou a usar construtor ligado (`VICTORY_BVH_BUILDER=1`), `VICTORY_AMBIENT=0.8` e a faixa `VICTORY_AMBIENT_RT=0.5,4`, que ficou certa dentro e fora (32 a 35 fps reais no cômodo, contra 21 do exe de antes das correções de luz). Não foi isolado qual das duas chaves do Fast causa o clarão. Os outros launchers não mudaram.
 - `rt-testes\medir-variante.ps1` ganhou `-AutoStart` (padrão 1): traz a janela do jogo para a frente, dá toques de Enter até o mundo carregar, mantém a tela ligada e maximiza. As rodadas não precisam mais de ninguém no PC.
 - `rt-testes\serie-luz.ps1`, `serie-luz-2.ps1`, `serie-luz-3.ps1`: compilação, conferência dos shaders e rodadas desta série. Resultados em `rt-testes\serie-luz-2026-11-30.txt`.
 

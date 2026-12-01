@@ -117,11 +117,14 @@ if /i "%MODE%"=="safe" (
 )
 
 rem --- Ray tracing ---
-rem The title's own BVH builder stays off in both cases.
+rem The title's own BVH builder stays off without RT; with RT it is turned on below.
 set "VICTORY_BVH_BUILDER=0"
 rem With RT: native DXR 1.1 ray tracing, see PORT-RT-NATIVO.md. The first run with it translates every
 rem   shader again, minutes of a black or broken screen, and the shader cache grows by about 1 GB.
-rem   VICTORY_AMBIENT=0 turns the stand-in for indirect light off: the traced light is used as it is.
+rem   The title's BVH builder runs, VICTORY_AMBIENT=0.8 keeps the stand-in for indirect light, and
+rem   VICTORY_AMBIENT_RT=0.5,4 keeps the traced indirect light between 0.5 and 4 times the estimate.
+rem   VIctory-Fast's keys (builder off, VICTORY_AMBIENT=0) blew the windows out white indoors in this
+rem   line; this set was the one that looked right both indoors and outdoors.
 rem Without RT: VICTORY_AMBIENT=0.8 is the stand-in for the indirect light the title would trace.
 rem   VICTORY_WINDOWS_BAR_MB gives the title's windows up to 2048 MB of card memory through the BAR:
 rem   about 5 ms less card time a frame on a 16 GB card. Only measured in runs of 1.5 minutes; if
@@ -129,7 +132,9 @@ rem   stutter, out-of-video-memory errors or a crash show in a long session, lea
 rem   with RT: with both, the card hung after 4 minutes.
 if "%RT%"=="1" (
   set "VICTORY_NATIVE_RT=1"
-  set "VICTORY_AMBIENT=0"
+  set "VICTORY_BVH_BUILDER=1"
+  set "VICTORY_AMBIENT=0.8"
+  set "VICTORY_AMBIENT_RT=0.5,4"
 ) else (
   set "VICTORY_AMBIENT=0.8"
   set "VICTORY_WINDOWS_BAR_MB=2048"

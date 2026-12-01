@@ -36,7 +36,11 @@ Each switch below is off unless it is set.
   `VICTORY_NATIVE_RT` unset, shader translation is byte for byte the same as
   before: all 25,694 shaders were translated again with 0 differences. The
   port, its checks and its risks are written up in
-  [PORT-RT-NATIVO.md](PORT-RT-NATIVO.md) (in Portuguese).
+  [PORT-RT-NATIVO.md](PORT-RT-NATIVO.md) (in Portuguese). The launcher runs
+  it with the title's BVH builder on (`VICTORY_BVH_BUILDER=1`), the stand-in
+  for indirect light at `VICTORY_AMBIENT=0.8` and the band
+  `VICTORY_AMBIENT_RT=0.5,4`, the set that looked right both indoors and
+  outdoors.
 - **Smaller ports found in the history:** bounds for reflections and for the
   light of particles (`VICTORY_REFLECT_MOST`, `VICTORY_AMBIENT_ALPHA`) and
   CPU-side changes from ProjectLeonida/mandy; CPU-side pieces from
@@ -64,6 +68,10 @@ machine above, in real frames per second (not counting generated frames):
 | No ray tracing (build before the light fixes) | 38.2 |
 | Native ray tracing, before the `da834fef` light fixes | 29.2 to 31.2 |
 | Native ray tracing, after them | 35 to 37.6 |
+
+Indoors, in one room, with the launcher's ray tracing keys: 32 to 35 real
+fps, against 21 for the build before the light fixes (same room, same
+machine).
 
 Without ray tracing, the draw cut alone took the same spot from 34.0 to 36.4
 fps, and 40.3 with `VICTORY_WINDOWS_BAR_MB=2048` (measured on 2026-11-30, see
@@ -110,6 +118,9 @@ repository.
   3 GiB and 4,095 copies.
 - The first run with ray tracing translates every shader again (minutes of a
   black or broken screen) and the shader cache grows by about 1 GB.
+- VIctory-Fast's ray tracing keys (`VICTORY_BVH_BUILDER=0` with
+  `VICTORY_AMBIENT=0`) blow the windows out white indoors in this fork; which
+  of the two causes it was not isolated.
 
 ## Credits for this fork
 
