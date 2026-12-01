@@ -67,7 +67,7 @@ machine above, in real frames per second (not counting generated frames):
 |---|---|
 | No ray tracing (build before the light fixes) | 38.2 |
 | Native ray tracing, before the `da834fef` light fixes | 29.2 to 31.2 |
-| Native ray tracing, after them | 35 to 37.6 |
+| Native ray tracing, after them, with the launcher's keys | 33.8 to 37.2 |
 
 Indoors, in one room, with the launcher's ray tracing keys: 32 to 35 real
 fps, against 21 for the build before the light fixes (same room, same
