@@ -1,3 +1,127 @@
+# This fork: Series S on an RX 9070 XT
+
+This is droox's fork of
+[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
+with ports from other VIctory forks on top. Everything after the horizontal
+rule below is the upstream README, unchanged.
+
+It has been tested on one machine only: Intel i9-14900K, Radeon RX 9070 XT
+16 GB, 32 GB RAM, Windows 11, with the title run in the Series S profile
+(`--console series-s`, 1080p output). Nothing here has been checked on other
+hardware.
+
+This repository does not contain or distribute any game files; everyone needs
+their own dump of the title.
+
+## What it adds
+
+Each switch below is off unless it is set.
+
+- **Fewer draws a frame, through the title's own level-of-detail settings:**
+  `VICTORY_LOD_SCALE` (distance drawn in detail), `VICTORY_SMALL_CULL` (how
+  small on screen a thing may be before it is left out) and
+  `VICTORY_VEHICLE_LOD_BIAS` (how soon vehicles take simpler models), in
+  `crates/victory-loader/src/lod.rs`. With list calls written down
+  (`VICTORY_THIN`) the frame is as long as the longest lists take to
+  translate, and fewer draws make shorter lists. Three of the four patched
+  sites come from ToLIManl's VIctory-Hydra; the fourth makes the value stay
+  when the world is loaded.
+- **Anisotropic filtering:** `VICTORY_ANISOTROPY` (2 to 16) makes the
+  title's trilinear samplers anisotropic. The first run with it makes every
+  pipeline again (about a minute at a few fps, once).
+- **Native ray tracing:** `VICTORY_NATIVE_RT=1` lifts the title's RDNA2 BVH
+  loops to DXIL SM 6.6 RayQuery and builds the acceleration structures with
+  DXR 1.1. It is ported from maren-halv/VIctory-Fast (`2472db10`, GPL-3.0),
+  with the indirect light fixes of its commit `da834fef`. With
+  `VICTORY_NATIVE_RT` unset, shader translation is byte for byte the same as
+  before: all 25,694 shaders were translated again with 0 differences. The
+  port, its checks and its risks are written up in
+  [PORT-RT-NATIVO.md](PORT-RT-NATIVO.md) (in Portuguese).
+- **Smaller ports found in the history:** bounds for reflections and for the
+  light of particles (`VICTORY_REFLECT_MOST`, `VICTORY_AMBIENT_ALPHA`) and
+  CPU-side changes from ProjectLeonida/mandy; CPU-side pieces from
+  VIctory-Fast; thread placement (`VICTORY_TITLE_AFFINITY`); memory fixes by
+  kripotker and mavis140; new card memory resident without MakeResident
+  unless `VICTORY_WAIT_RESIDENT=1` (from FrozenGuy7/VIctory-RAZDA-NV);
+  Belobug's PR #477 (`VICTORY_WC_NO_BACK`); a tree culling fix; DualSense
+  output (vibration and adaptive triggers); textures the title rewrites in
+  place kept in step (TV and phone video); audio DSP convolutions (TVs, phone
+  calls, reverb); stream replacement (`VICTORY_REPLACE_STREAMS`).
+- **A launcher:** `scripts\play-series-s.bat`, with the settings this fork is
+  played with, each group commented.
+
+## Measured
+
+At one spot of the map (a gas station, the same save, a 60 s window), on the
+machine above, in real frames per second (not counting generated frames):
+
+| Configuration | Real fps |
+|---|---|
+| No ray tracing | 38.2 |
+| Native ray tracing, before the `da834fef` light fixes | 29 to 31 |
+| Native ray tracing, after them | 35 to 37.6 |
+
+These are numbers from one place on one PC, not a benchmark. The runs were
+made with launchers that also had the FidelityFX upscaler and frame
+generation on, which `scripts\play-series-s.bat` leaves off by default.
+
+## Building and running
+
+The toolchain is pinned in `rust-toolchain.toml`; the requirements are the
+ones listed under "How to run it" in the upstream README below.
+
+```powershell
+cargo build --release -p victory
+copy victory.example.toml victory.toml   # set game_dir to your own dump, outside this folder
+scripts\play-series-s.bat                # no ray tracing
+scripts\play-series-s.bat RT             # native ray tracing
+```
+
+`SAFE` (or `FAST`) can be added to choose the mode; without it the launcher
+uses SAFE without ray tracing and FAST with it, as tested. The log goes to
+`logs\`. AMD's FidelityFX upscaler and 2x frame generation stay off unless
+`VICTORY_FFX_DIR` names a folder with the FidelityFX SDK's DirectX 12 DLLs,
+which are not part of this repository.
+
+## Not tested, and known risks
+
+- A long session moving around the map with the current ray tracing build;
+  the in-game runs were short, and the longest was 10 minutes standing still.
+- Ray tracing together with `VICTORY_WINDOWS_BAR_MB`: with both on, the card
+  hung after 4 minutes, and the cause was not isolated. The launcher leaves
+  it out with ray tracing. Without ray tracing it was only measured in short
+  runs.
+- Minimizing and alt-tabbing with ray tracing on.
+- Static ray tracing structures are no longer let go when unused (that is
+  what fixed the dark indirect light), so their number grows during a
+  session.
+- Pre-mapped vertex and index pages are not given back; they are capped at
+  3 GiB and 4,095 copies.
+- The first run with ray tracing translates every shader again (minutes of a
+  black or broken screen) and the shader cache grows by about 1 GB.
+
+## Credits for this fork
+
+The upstream credits are below. On top of them, as recorded in the history:
+
+- **avatarmanz**: VIctory-7900XTX, the line this fork follows.
+- **maren-halv/VIctory-Fast**: native ray tracing, its light fixes, CPU-side
+  pieces and the thread placement idea.
+- **ToLIManl's VIctory-Hydra**: the level-of-detail sites behind the draw cut.
+- **ProjectLeonida/mandy**: reflection and particle light bounds, CPU-side
+  changes.
+- **kripotker** and **mavis140**: memory fixes.
+- **Belobug**: PR #477 and earlier work credited upstream.
+- **The Void (MasterDomino)**: the tree culling fix.
+- **TG0000** and **TaynanGT**: thread placement.
+- **FrozenGuy7/VIctory-RAZDA-NV**: card memory without MakeResident.
+- **Ahmet Dedeler**: textures rewritten in place.
+- **Yve**: audio DSP convolutions.
+- **Project Neptune VI**: stream replacement.
+- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+
+---
+
 # VIctory on an RX 7900 XTX
 
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer

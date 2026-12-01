@@ -76,3 +76,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Logs written by scripts\play-series-s.bat
+/logs/

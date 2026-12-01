@@ -1,5 +1,7 @@
 # Port do RT nativo (DXR 1.1 RayQuery) do VIctory-Fast para o fgfix
 
+> **Nota sobre os códigos de commit:** os códigos deste fork citados aqui (`c0e4421f`, `4f055a00`, `c6eb29c0`, `7b5774e0` etc.) são os do ramo de trabalho privado. No ramo público os mesmos commits têm outros códigos; ache cada um pelo assunto (`git log --oneline`). Os códigos de outros repositórios (VIctory-Fast `2472db10`, `da834fef` e os demais) não mudam. Pastas citadas como `VIctory-data-avatar` e `target-rt` são locais e não estão no repositório.
+
 - **Origem:** maren-halv/VIctory-Fast `2472db10` (GPL-3.0).
 - **Base:** `fgfix` `93d4aa4a`, branch `rt-nativo`, só commits locais.
 - **Chave:** `VICTORY_NATIVE_RT=1`. O padrão é desligado.
