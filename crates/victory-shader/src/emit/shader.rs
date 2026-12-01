@@ -107,6 +107,7 @@ pub const DXR_NORMALS_WORDS: u32 = 33_554_432;
 #[inline]
 pub fn pack_oct_normal_u32(nx: f32, ny: f32, nz: f32) -> u32 {
     let len2 = nx * nx + ny * ny + nz * nz;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must take this branch too
     if !(len2 > 1e-20) || !len2.is_finite() {
         return DXR_NORMALS_FALLBACK;
     }

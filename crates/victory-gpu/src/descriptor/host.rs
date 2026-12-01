@@ -4612,9 +4612,7 @@ fn make_twinned(
                 && crate::dxr::enabled()
             {
                 let guest_tlas_va = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
-                let Some((host_tlas_gpu_va, slab_buf)) = crate::dxr::tlas_srv(guest_tlas_va) else {
-                    return None;
-                };
+                let (host_tlas_gpu_va, slab_buf) = crate::dxr::tlas_srv(guest_tlas_va)?;
                 let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_UNKNOWN,
                     ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,

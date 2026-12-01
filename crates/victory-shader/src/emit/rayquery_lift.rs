@@ -47,6 +47,8 @@
 //!      `let (tail, outs) = super::rayquery_lift::emit_ray_loop(&mut self.s, self.cur, self.block[rl.exit_block].unwrap(), rl, &inputs);`,
 //!      insert `(v, Val::I32(x))` for `(v, x)` in `outs` into `self.vals`,
 //!      set `self.tail[rl.exit_pred] = Some(tail);`, and `continue;`!
+// Kept as VIctory-Fast has it, so that its later changes merge; these lints are about style.
+#![allow(clippy::collapsible_if, clippy::if_same_then_else, clippy::question_mark, clippy::only_used_in_recursion)]
 
 use std::collections::{HashMap, HashSet};
 

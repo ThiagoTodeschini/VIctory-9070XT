@@ -9,6 +9,8 @@
 //! command list as owned [`DxrOp`] records and replayed on the submission
 //! thread inside `Host::submit` right after `card_before` uploads dirty guest
 //! buffers and arenas — never on `VICTORY_THIN` recording/worker threads.
+// Kept as VIctory-Fast has it, so that its later changes merge; these lints are about style.
+#![allow(clippy::collapsible_if, clippy::identity_op, clippy::doc_lazy_continuation, clippy::not_unsafe_ptr_arg_deref, clippy::manual_range_contains, clippy::while_let_loop, clippy::question_mark, clippy::unnecessary_literal_unwrap, clippy::assertions_on_constants, clippy::excessive_precision)]
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -4656,6 +4658,7 @@ pub fn enqueue_rehydrate_batched(
 /// Reads guest bytes `[va, va + dst.len())` via host-side shadow staging when the range
 /// overlaps a Mode-1/Mode-2 `PAGE_NOACCESS` tripwire (Spec-Trap #4), or via `safecopy`
 /// (`copy_mapped_ok`) otherwise — never directly dereferencing or self-tripping tripwires.
+#[allow(unused_variables)] // `addr` is not read
 fn safe_read_guest_bytes(va: u64, dst: &mut [u8]) -> bool {
     if va == 0 || dst.is_empty() {
         return false;

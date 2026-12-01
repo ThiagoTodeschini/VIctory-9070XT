@@ -6654,6 +6654,7 @@ impl Host {
         }
         let mut dxr = crate::dxr::record_submission(self, runs, &mut lists, &mut firsts);
         let batches = dxr.as_mut().map(crate::dxr::DxrSubmission::take_async_batches).unwrap_or_default();
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut check_start = lists.len();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
@@ -11023,6 +11024,7 @@ impl Host {
 
 /// The interface texture frame generation composes ([`crate::ffx`]): the
 /// window's size and format, in the common state, made once per size.
+#[allow(dead_code)] // nothing draws the interface plane alone yet (see `Host::ui`)
 fn framegen_ui(
     host: &Host,
     ui: &mut Option<ID3D12Resource>,

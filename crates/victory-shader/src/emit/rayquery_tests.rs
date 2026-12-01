@@ -3,6 +3,8 @@
 //! Covers both bound `RaytracingAccelerationStructure` root SRVs (`t0, space1`)
 //! and SM 6.6 `ResourceDescriptorHeap` SRVs, opaque hit/miss state queries, and
 //! non-opaque `Proceed()` / `CommitNonOpaqueTriangleHit()` traversal loops.
+// Kept as VIctory-Fast has it, so that its later changes merge; these lints are about style.
+#![allow(clippy::excessive_precision)]
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;

@@ -1009,7 +1009,7 @@ fn framegen_prepare(api: &Api, d: &DispatchUpscale) {
     } else {
         now
     };
-    if last >= frame + 1 {
+    if last > frame {
         return;
     }
     PREPARED_BEFORE.store(last, Ordering::Release);

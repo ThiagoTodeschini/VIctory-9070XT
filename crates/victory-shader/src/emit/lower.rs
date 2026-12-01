@@ -448,12 +448,14 @@ struct Lower<'a> {
     /// Lifted `RayLoop`s discovered in `Lower::new` and consumed in `Lower::run`.
     ray_loops: Vec<super::rayquery_lift::RayLoop>,
     /// IR entry blocks of lifted `RayLoop`s (replaced by `emit_ray_loop`).
+    #[allow(dead_code)] // kept with the other `RayLoop` bookkeeping; only `new` uses the set
     ray_entries: HashSet<usize>,
     /// IR blocks skipped during lowering (deleted BVH scaffolding).
     ray_skipped: HashSet<usize>,
     /// Dead `ds_write*` sentinel stores outside lifted BVH loops when `@lds` has no live readers.
     dead_lds_writes: HashSet<Site>,
     /// Whether any lifted `RayLoop` is a `RayLoopKind::AnyHit`.
+    #[allow(dead_code)] // kept with the other `RayLoop` bookkeeping; nothing reads it yet
     has_anyhit_loop: bool,
     /// Pre-allocated `RayQuery` handles indexed by lifted `rq_group` (1 handle per group, `ARCH-14`).
     ray_queries: Vec<V>,
@@ -3031,6 +3033,7 @@ impl<'a> Lower<'a> {
                 );
             }
             for sub in &rl.direct_normals {
+                #[allow(clippy::map_entry)] // the body also fills `direct_normal_dead`
                 if !self.direct_normal_fetch.contains_key(&sub.fetch_site) {
                     self.direct_normal_fetch
                         .insert(sub.fetch_site, (rl.rq_group, sub.negate));
