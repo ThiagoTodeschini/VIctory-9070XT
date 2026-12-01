@@ -163,7 +163,7 @@ Estas funções já existiam no fork e as assinaturas batem (compila): `shadow::
 ## O que ficou de fora, e por quê
 
 - **Melhorias do Fast fora do RT:** `resource.rs`, o campo `wait` de `ir.rs`, `structure.rs`, `native.rs`, o LICM e outros passes do `opt.rs`. Mudariam a tradução com RT desligado.
-- **`pipeline/make.rs` e `VICTORY_BVH_SKIP_OFF`:** o primeiro pula `CS_RaytracingResolve` quando não há raios. Os dois mudariam o comportamento com RT desligado.
+- **`pipeline/make.rs` e a chave `BVH_SKIP_OFF` do Fast (prefixo VICTORY):** o primeiro pula `CS_RaytracingResolve` quando não há raios. Os dois mudariam o comportamento com RT desligado.
 - **`list/thin.rs`:** o Fast grava `DXR_OP` no fluxo thin; aqui foi trocado por `thin::defer`.
 - **`host/panel.rs`:** só o rótulo "DXR", cosmético.
 - **`heap_worker.rs`:** só comentários.
@@ -221,13 +221,13 @@ Achados da auditoria arquivo por arquivo contra o Fast (29/11, noite). Nenhum de
 - A imagem com RT nativo é a do Fast. Para não ter sombras pretas, o dono do fork escolheu a faixa.
 - **Launcher de jogo:** `VIctory-data-avatar\Jogar Series S RT.bat` = o launcher de teste + `VICTORY_AMBIENT_RT=0.5,4`, FAST por padrão (argumento `SAFE` para o modo seguro), log `seriess-rt-<modo>-<data>.log`. Os valores da faixa ainda são o primeiro chute; ajustar a olho.
 - Próximos passos de código, em ordem de valor: item 3 (custo na placa), item 2 (cortes do modo FAST), item 4 (BLAS faltando).
-- **Memória do sistema:** depois de um reinício o arquivo de paginação volta a 8 GB e o limite de commit fica em 39,7 GB. Com Brave, Discord, ChatGPT e o Claude abertos, o jogo com RT deixa de 1 a 2 GB de commit livres (o RT usa uns 2,3 GB a mais); o Windows aumenta o arquivo de paginação sozinho quando chega perto. Fechar programas ou fixar um arquivo de paginação maior resolve.
+- **Memória do sistema:** depois de um reinício o arquivo de paginação volta a 8 GB e o limite de commit fica em 39,7 GB. Com navegador e outros programas grandes abertos, o jogo com RT deixa de 1 a 2 GB de commit livres (o RT usa uns 2,3 GB a mais); o Windows aumenta o arquivo de paginação sozinho quando chega perto. Fechar programas ou fixar um arquivo de paginação maior resolve.
 
 ## Luz indireta: sincronização com o VIctory-Fast `da834fef` (30/11/2026, ramo `rt-luz`)
 
 Ramo `rt-luz` = `lod-corte` (`ffa347cd`) + `c6eb29c0` (o port) + `7b5774e0` (consertos da revisão). Worktree `VIctory-avatar-rtluz`, exe `target-rtluz\release\victory.exe`. Só commits locais.
 
-O dono reclamou que o RT estava feio: tudo o que não pegava sol direto ficava quase preto. O Fast tinha três commits depois da nossa base `2472db10` (`de676b85`, `d58a0062`, `da834fef`) que tratam disso. O código-fonte foi baixado com autorização dele (só fonte, nenhum binário).
+A imagem com RT estava escura: tudo o que não pegava sol direto ficava quase preto. O Fast tinha três commits depois da nossa base `2472db10` (`de676b85`, `d58a0062`, `da834fef`) que tratam disso. O código-fonte foi baixado com autorização do dono do fork (só fonte, nenhum binário).
 
 ### O que entrou
 

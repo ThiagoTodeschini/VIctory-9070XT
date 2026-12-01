@@ -3,14 +3,14 @@ setlocal
 rem Plays the title as an Xbox Series S (1080p output) with the settings this fork is tested with.
 rem Tested on one PC only: Intel i9-14900K (hybrid P/E cores), Radeon RX 9070 XT 16 GB, 32 GB RAM, Windows 11.
 rem
-rem Usage:  scripts\play-series-s.bat [RT] [SAFE|FAST]
+rem Usage:  scripts\play-series-s.cmd [RT] [SAFE|FAST]
 rem   (none)  no ray tracing, SAFE mode
 rem   RT      native ray tracing (DXR 1.1 RayQuery, VICTORY_NATIVE_RT), FAST mode
 rem   SAFE    leaves out the newer, faster ways (the first thing to try when something is wrong)
 rem   FAST    list calls written down and translated by our own threads (VICTORY_THIN)
 rem
 rem Before the first run:
-rem   1. Build:   cargo build --release -p victory   (gives target\release\victory.exe)
+rem   1. Build:   cargo build --locked --release -p victory  (gives target\release\victory.exe)
 rem   2. Copy victory.example.toml to victory.toml and set game_dir to YOUR own dump.
 rem Each of these may be set beforehand to override the default:
 rem   EXE             the VIctory executable    (default: ..\target\release\victory.exe)
@@ -33,7 +33,7 @@ for %%a in (%*) do (
 )
 if defined BAD (
   echo Unknown argument: %BAD%
-  echo Usage: scripts\play-series-s.bat [RT] [SAFE^|FAST]
+  echo Usage: scripts\play-series-s.cmd [RT] [SAFE^|FAST]
   exit /b 2
 )
 rem Defaults as tested: SAFE without ray tracing, FAST with it.
@@ -41,11 +41,11 @@ if not defined MODE if "%RT%"=="1" (set "MODE=fast") else (set "MODE=safe")
 
 rem --- Files ---
 if not exist "%EXE%" (
-  echo No %EXE%. Build it first: cargo build --release -p victory
+  echo No "%EXE%". Build it first: cargo build --locked --release -p victory
   exit /b 1
 )
 if not exist "%VICTORY_CONFIG%" (
-  echo No %VICTORY_CONFIG%. Copy victory.example.toml to victory.toml and point it at your own dump.
+  echo No "%VICTORY_CONFIG%". Copy victory.example.toml to victory.toml and point it at your own dump.
   exit /b 1
 )
 rem game_dir is read from the config file when it is written as in victory.example.toml (single quotes).
@@ -56,11 +56,11 @@ if not defined GAME_EXE (
   )
 )
 if not defined GAME_EXE (
-  echo Where is your dump? Set game_dir in %VICTORY_CONFIG%, or VICTORY_GAME_DIR, or GAME_EXE.
+  echo Where is your dump? Set game_dir in "%VICTORY_CONFIG%", or VICTORY_GAME_DIR, or GAME_EXE.
   exit /b 1
 )
 if not exist "%GAME_EXE%" (
-  echo No %GAME_EXE%.
+  echo No "%GAME_EXE%".
   exit /b 1
 )
 if not exist "%LOGS%" mkdir "%LOGS%"
@@ -147,7 +147,8 @@ set "VICTORY_VEHICLE_LOD_BIAS=0.5"
 
 rem 16x anisotropic filtering for the title's trilinear samplers (2 to 16; the Series S setting is 0).
 rem The first run with it makes every pipeline again: a minute or so at a few fps, once.
-set "VICTORY_ANISOTROPY=16"
+rem Not used with RT: the RT runs were measured without it.
+if not "%RT%"=="1" set "VICTORY_ANISOTROPY=16"
 
 rem Above the title's 30 fps cap (target 60).
 set "VICTORY_FRAME_INTERVAL_MS=16.667"
@@ -178,7 +179,8 @@ rem Controller vibration strength, 0 to 1 (0 turns it off).
 set "VICTORY_DS_RUMBLE=1"
 
 rem --- Optional: AMD FidelityFX upscaler and 2x frame generation (off by default) ---
-rem Needs the DirectX 12 DLLs of AMD's FidelityFX SDK 2.x (amd_fidelityfx_upscaler_dx12.dll and
+rem Needs the DirectX 12 DLLs of AMD's FidelityFX SDK 2.x, from Kits\FidelityFX\signedbin
+rem (amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll and
 rem amd_fidelityfx_framegeneration_dx12.dll), which are not part of this repository.
 rem To turn it on, set VICTORY_FFX_DIR to the folder holding them before running this script.
 rem The title then uses FidelityFX, upscaler kind 7, at its own 2/3 scale and the frames shown are doubled.

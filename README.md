@@ -47,7 +47,11 @@ Each switch below is off unless it is set.
   output (vibration and adaptive triggers); textures the title rewrites in
   place kept in step (TV and phone video); audio DSP convolutions (TVs, phone
   calls, reverb); stream replacement (`VICTORY_REPLACE_STREAMS`).
-- **A launcher:** `scripts\play-series-s.bat`, with the settings this fork is
+- **FidelityFX 2x frame generation:** `VICTORY_FRAMEGEN=1` (optional, off
+  unless set) doubles the frames shown with AMD's FidelityFX frame
+  generation. It needs the FidelityFX SDK's DirectX 12 DLLs, which are not
+  part of this repository (see "Building and running").
+- **A launcher:** `scripts\play-series-s.cmd`, with the settings this fork is
   played with, each group commented.
 
 ## Measured
@@ -57,13 +61,17 @@ machine above, in real frames per second (not counting generated frames):
 
 | Configuration | Real fps |
 |---|---|
-| No ray tracing | 38.2 |
-| Native ray tracing, before the `da834fef` light fixes | 29 to 31 |
+| No ray tracing (build before the light fixes) | 38.2 |
+| Native ray tracing, before the `da834fef` light fixes | 29.2 to 31.2 |
 | Native ray tracing, after them | 35 to 37.6 |
+
+Without ray tracing, the draw cut alone took the same spot from 34.0 to 36.4
+fps, and 40.3 with `VICTORY_WINDOWS_BAR_MB=2048` (measured on 2026-11-30, see
+the commit message of the level-of-detail change).
 
 These are numbers from one place on one PC, not a benchmark. The runs were
 made with launchers that also had the FidelityFX upscaler and frame
-generation on, which `scripts\play-series-s.bat` leaves off by default.
+generation on, which `scripts\play-series-s.cmd` leaves off by default.
 
 ## Building and running
 
@@ -71,17 +79,20 @@ The toolchain is pinned in `rust-toolchain.toml`; the requirements are the
 ones listed under "How to run it" in the upstream README below.
 
 ```powershell
-cargo build --release -p victory
+cargo build --locked --release -p victory
 copy victory.example.toml victory.toml   # set game_dir to your own dump, outside this folder
-scripts\play-series-s.bat                # no ray tracing
-scripts\play-series-s.bat RT             # native ray tracing
+scripts\play-series-s.cmd                # no ray tracing
+scripts\play-series-s.cmd RT             # native ray tracing
 ```
 
 `SAFE` (or `FAST`) can be added to choose the mode; without it the launcher
 uses SAFE without ray tracing and FAST with it, as tested. The log goes to
 `logs\`. AMD's FidelityFX upscaler and 2x frame generation stay off unless
-`VICTORY_FFX_DIR` names a folder with the FidelityFX SDK's DirectX 12 DLLs,
-which are not part of this repository.
+`VICTORY_FFX_DIR` names a folder with the FidelityFX SDK 2.x's DirectX 12
+DLLs from `Kits\FidelityFX\signedbin` (`amd_fidelityfx_loader_dx12.dll`,
+`amd_fidelityfx_upscaler_dx12.dll` and
+`amd_fidelityfx_framegeneration_dx12.dll`), which are not part of this
+repository.
 
 ## Not tested, and known risks
 
@@ -118,6 +129,7 @@ The upstream credits are below. On top of them, as recorded in the history:
 - **Ahmet Dedeler**: textures rewritten in place.
 - **Yve**: audio DSP convolutions.
 - **Project Neptune VI**: stream replacement.
+- **PastiiJay** (commit `9e7082f`, through mintymerry7's rdna4-perf branch): FidelityFX 2x frame generation.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ---

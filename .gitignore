@@ -77,5 +77,5 @@
 Thumbs.db
 .DS_Store
 
-# Logs written by scripts\play-series-s.bat
+# Logs written by scripts\play-series-s.cmd
 /logs/
